@@ -17,6 +17,16 @@ via the Neuron vLLM-Omni plugin. Branch `pika-h3-flex`.
 | steps 2, 3, 6 | **DONE** | per-request `num_inference_steps`; knots subsample the trained grid; 6/3 verified |
 | fast inference | **TP=8: 8.9 s/step warm** | see numbers below |
 
+## Session 5 (2026-11-19, reservation cr-0d7fb090183ae9198, box i-0f2fead61957b77b3)
+
+SGLang-Neuron port: `sglang/` (patch against sglang-neuron, README, results). Box runs the Ubuntu
+26.04 torch-neuronx 2.14 DLAMI (PyTorch Native) with `pytorch-inference-sglang-neuron:v0.1.0`;
+SSH via `deploy/boxsg.sh`.
+- MiniMax-H3 base: 0.84 s/step at 5 s TP8xCP8, 50 steps in 44 s, VAE 1.1 s.
+- Pika t2va 6/3/2 steps: 7.6 / 4.9 / 4.1 s warm. fl2va: 8.3 s (first), 9.3 s (first+last);
+  frame 0 at 37.0 dB. 10 s: 20.8 s. 15 s: device OOM (text encoder replicated per CP group).
+- Not ported yet: ref2va, 15 s.
+
 ## Session 4 additions (2026-11-06, reservation cr-01ac64041da0ea872)
 
 - **Step-0 warmup solved**: the ~225s was the per-shape NEFF/executor load on the first

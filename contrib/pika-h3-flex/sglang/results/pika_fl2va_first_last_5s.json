@@ -1,0 +1,122 @@
+[
+ {
+  "run": 0,
+  "duration": "5",
+  "steps": 6,
+  "wall_s": 500.39,
+  "video_shape": [
+   124,
+   768,
+   1344,
+   3
+  ],
+  "audio_shape": [
+   2,
+   165600
+  ],
+  "video_mean": 128.36949935629212,
+  "video_std": 47.62650986977999,
+  "metrics": {
+   "request_id": null,
+   "stages": {
+    "TextEncodingStage": 90047.53125,
+    "ImageVAEEncodingStage": 9585.857421875,
+    "DenoisingStage": 330440.53125,
+    "DecodingStage": 68987.234375,
+    "AudioDecodingStage": 36.39657974243164,
+    "Scheduler.return_result.spill_arrays": 170.09066499940673,
+    "Scheduler.return_result.spill_cuda": 0.07694699979765574,
+    "SchedulerClient.materialize_file_refs": 136.2041729998964
+   },
+   "denoising_stages": [
+    "DenoisingStage"
+   ],
+   "steps": [
+    318873.96875,
+    953.337890625,
+    960.3102416992188,
+    959.9478149414062,
+    959.6177368164062,
+    950.5691528320312
+   ],
+   "total_duration_ms": 499214.65735200036,
+   "warmup_failed": false,
+   "memory_snapshots": {
+    "before_forward": {
+     "allocated_mb": 17249.35,
+     "reserved_mb": 17548.0,
+     "peak_allocated_mb": 17249.35,
+     "peak_reserved_mb": 17548.0,
+     "peak_host_anon_mb": 8919.28
+    },
+    "after_forward": {
+     "allocated_mb": 17436.85,
+     "reserved_mb": 18458.0,
+     "peak_allocated_mb": 17999.86,
+     "peak_reserved_mb": 18458.0,
+     "peak_host_anon_mb": 13082.44
+    }
+   }
+  }
+ },
+ {
+  "run": 1,
+  "duration": "5",
+  "steps": 6,
+  "wall_s": 9.28,
+  "video_shape": [
+   124,
+   768,
+   1344,
+   3
+  ],
+  "audio_shape": [
+   2,
+   165600
+  ],
+  "video_mean": 128.36949935629212,
+  "video_std": 47.62650986977999,
+  "metrics": {
+   "request_id": null,
+   "stages": {
+    "TextEncodingStage": 779.277099609375,
+    "ImageVAEEncodingStage": 220.4805145263672,
+    "DenoisingStage": 5946.4521484375,
+    "DecodingStage": 1071.4227294921875,
+    "AudioDecodingStage": 33.27340650558472,
+    "Scheduler.return_result.spill_arrays": 166.8428880002466,
+    "Scheduler.return_result.spill_cuda": 0.058691999583970755,
+    "SchedulerClient.materialize_file_refs": 135.4797840003812
+   },
+   "denoising_stages": [
+    "DenoisingStage"
+   ],
+   "steps": [
+    969.197509765625,
+    960.450927734375,
+    961.8390502929688,
+    965.9522705078125,
+    968.6527709960938,
+    965.1368408203125
+   ],
+   "total_duration_ms": 8199.660885999947,
+   "warmup_failed": false,
+   "memory_snapshots": {
+    "before_forward": {
+     "allocated_mb": 17436.85,
+     "reserved_mb": 18458.0,
+     "peak_allocated_mb": 17436.85,
+     "peak_reserved_mb": 18458.0,
+     "peak_host_anon_mb": 13082.44
+    },
+    "after_forward": {
+     "allocated_mb": 17436.85,
+     "reserved_mb": 18572.0,
+     "peak_allocated_mb": 18112.36,
+     "peak_reserved_mb": 18572.0,
+     "peak_host_anon_mb": 13082.44
+    }
+   }
+  }
+ }
+]

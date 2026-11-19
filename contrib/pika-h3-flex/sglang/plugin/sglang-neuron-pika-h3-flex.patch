@@ -1,0 +1,918 @@
+diff --git a/sglang_neuron/diffusion/minimax_h3_pipeline.py b/sglang_neuron/diffusion/minimax_h3_pipeline.py
+index f86b063..97463db 100644
+--- a/sglang_neuron/diffusion/minimax_h3_pipeline.py
++++ b/sglang_neuron/diffusion/minimax_h3_pipeline.py
+@@ -252,14 +252,27 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
+     # The Neuron model loads its own components from the checkpoint directory.
+     _required_config_modules: list[str] = []
+ 
++    def _resolve_model_path(self, model_path: str) -> str:
++        return _local_model_path(model_path)
++
++    def _build_model(self, model_path: str, world: int, server_args):
++        """The Neuron model, on the host; ``torch``'s default dtype is the model dtype."""
++        from sglang_neuron.diffusion.models.minimax_h3.neuron_minimax_h3 import (
++            NeuronMiniMaxH3Model,
++        )
++
++        return NeuronMiniMaxH3Model(
++            model_path,
++            dtype=torch.bfloat16,
++            vae_patch_parallel_size=world,
++            model_config=server_args.pipeline_config.transformer_overrides,
++        )
++
+     def load_modules(self, server_args, loaded_modules=None) -> dict:
+         import torch.distributed as dist
+ 
+         from sglang_neuron.diffusion import runtime
+         from sglang_neuron.diffusion.envs import compile_kwargs
+-        from sglang_neuron.diffusion.models.minimax_h3.neuron_minimax_h3 import (
+-            NeuronMiniMaxH3Model,
+-        )
+ 
+         world = dist.get_world_size()
+         tp = int(server_args.tp_size or 1)
+@@ -273,18 +286,13 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
+         runtime.initialize_model_groups(
+             tensor_parallel_size=tp, context_parallel_size=cp, cfg_parallel_size=1
+         )
+-        model_path = _local_model_path(self.model_path)
++        model_path = self._resolve_model_path(self.model_path)
+         t0 = time.perf_counter()
+         # The Neuron modules create their parameters in the model dtype (torch's default here).
+         previous_dtype = torch.get_default_dtype()
+         torch.set_default_dtype(torch.bfloat16)
+         try:
+-            model = NeuronMiniMaxH3Model(
+-                model_path,
+-                dtype=torch.bfloat16,
+-                vae_patch_parallel_size=world,
+-                model_config=server_args.pipeline_config.transformer_overrides,
+-            )
++            model = self._build_model(model_path, world, server_args)
+             model.load_weights()
+         finally:
+             torch.set_default_dtype(previous_dtype)
+@@ -292,7 +300,8 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
+         # Lazy: each graph compiles to a NEFF on its first call.
+         model.compile(**compile_kwargs())
+         logger.info(
+-            "Neuron MiniMax-H3 loaded in %.1fs (tp=%d cp=%d world=%d)",
++            "Neuron %s loaded in %.1fs (tp=%d cp=%d world=%d)",
++            type(model).__name__,
+             time.perf_counter() - t0,
+             tp,
+             cp,
+@@ -308,3 +317,83 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
+         self.add_stage(
+             NeuronMiniMaxH3Stage(self.modules["neuron_minimax_h3"]), "neuron_minimax_h3_stage"
+         )
++
++
++# --- Pika H3 Flex -------------------------------------------------------------------------------
++
++# The Pika H3 Flex step counts the Neuron pipeline runs: the release's six, and the subsampled
++# knots (models/minimax_h3/pika_h3_flex.py: PIKA_STEP_KNOTS). Kept here, import-light.
++PIKA_H3_FLEX_STEPS = (2, 3, 6)
++PIKA_H3_FLEX_SHIFTS = (("flow_shift", 12.0), ("audio_flow_shift", 3.0))
++
++
++@dataclass
++class NeuronPikaH3FlexPipelineConfig(NeuronMiniMaxH3PipelineConfig):
++    """Pika H3 Flex: MiniMax-H3 with the fl2va adapter merged into the DiT, six re-noising steps.
++
++    ``adapter_path`` (``--pipeline-config``) replaces the checkpoint's ``fl2va/adapter.safetensors``.
++    """
++
++    adapter_path: str | None = None
++
++
++@dataclass
++class NeuronPikaH3FlexSamplingParams(NeuronMiniMaxH3SamplingParams):
++    """MiniMax-H3 requests on Pika's schedule: 6 steps unless set (3 and 2 subsample the knots),
++    at the shifts the adapters were trained at."""
++
++    num_inference_steps: int = 6
++
++    def _validate(self) -> None:
++        super()._validate()
++        if int(self.num_inference_steps) not in PIKA_H3_FLEX_STEPS:
++            raise ValueError(
++                f"Pika H3 Flex runs {', '.join(map(str, PIKA_H3_FLEX_STEPS))} steps on its "
++                f"adapters' knots (6 is the release's); got {self.num_inference_steps}"
++            )
++        for name, trained in PIKA_H3_FLEX_SHIFTS:
++            value = getattr(self, name, None)
++            if value is not None and float(value) != trained:
++                raise ValueError(
++                    f"Pika H3 Flex adapters were trained at {name}={trained:g}; got {value}"
++                )
++
++
++class NeuronPikaH3FlexPipeline(NeuronMiniMaxH3Pipeline):
++    """Pika H3 Flex t2va and fl2va on Neuron (``models/minimax_h3/pika_h3_flex.py``).
++
++    The checkpoint is a directory holding the MiniMax-H3 base components with Pika's schedulers,
++    tokenizer, processor and ``fl2va/`` adapter (``tools/pika_h3_flex_tree.py`` links one from a
++    MiniMax-H3 and a Pika-H3-Flex download); the Pika Hub repo alone holds no base weights.
++    """
++
++    pipeline_name = "PikaH3FlexPipeline"
++    pipeline_config_cls = NeuronPikaH3FlexPipelineConfig
++    sampling_params_cls = NeuronPikaH3FlexSamplingParams
++
++    def _resolve_model_path(self, model_path: str) -> str:
++        if not os.path.isdir(model_path):
++            raise ValueError(
++                f"Pika H3 Flex on Neuron takes a local checkpoint directory, got {model_path!r}: "
++                "link one with tools/pika_h3_flex_tree.py"
++            )
++        return model_path
++
++    def _build_model(self, model_path: str, world: int, server_args):
++        from sglang_neuron.diffusion.models.minimax_h3.pika_h3_flex import NeuronPikaH3FlexModel
++
++        config = server_args.pipeline_config
++        return NeuronPikaH3FlexModel(
++            model_path,
++            adapter_path=getattr(config, "adapter_path", None),
++            dtype=torch.bfloat16,
++            vae_patch_parallel_size=world,
++            model_config=config.transformer_overrides,
++        )
++
++
++class NeuronPikaH3FlexModularPipeline(NeuronPikaH3FlexPipeline):
++    """``NeuronPikaH3FlexPipeline`` under the class a Pika ``modular_model_index.json`` names, for
++    a checkpoint directory whose name is not the Hub repo's."""
++
++    pipeline_name = "PikaH3FlexModularPipeline"
+diff --git a/sglang_neuron/diffusion/model_index.py b/sglang_neuron/diffusion/model_index.py
+index 18af5dd..3c9d55b 100644
+--- a/sglang_neuron/diffusion/model_index.py
++++ b/sglang_neuron/diffusion/model_index.py
+@@ -25,6 +25,9 @@ def read_model_index(model_path: str | None) -> dict:
+         return {}
+     if os.path.isdir(model_path):
+         path = os.path.join(model_path, "model_index.json")
++        if not os.path.isfile(path):
++            # A modular-only checkpoint (Pika H3 Flex), which SGLang's registry also reads.
++            path = os.path.join(model_path, "modular_model_index.json")
+         if not os.path.isfile(path):
+             return {}
+         with open(path) as f:
+diff --git a/sglang_neuron/diffusion/models/minimax_h3/__init__.py b/sglang_neuron/diffusion/models/minimax_h3/__init__.py
+index 69e6fcf..d328c69 100644
+--- a/sglang_neuron/diffusion/models/minimax_h3/__init__.py
++++ b/sglang_neuron/diffusion/models/minimax_h3/__init__.py
+@@ -5,3 +5,9 @@
+ # Import-light: the platform reads them before any worker or pipeline module loads.
+ MINIMAX_H3_CLASS_NAME = "MiniMaxH3ModularPipeline"
+ MINIMAX_H3_HF_PATHS = ("MiniMaxAI/MiniMax-H3", "MiniMax/MiniMax-H3")
++
++# Pika H3 Flex (MiniMax-H3 + Pika's six-step LoRA adapters): its modular_model_index.json class, the
++# class SGLang's registry maps the Hub ID to, and the Hub ID.
++PIKA_H3_FLEX_CLASS_NAME = "PikaH3FlexModularPipeline"
++PIKA_H3_FLEX_PIPELINE_NAME = "PikaH3FlexPipeline"
++PIKA_H3_FLEX_HF_PATHS = ("Pika-Labs/Pika-H3-Flex",)
+diff --git a/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py
+new file mode 100644
+index 0000000..7c7bc38
+--- /dev/null
++++ b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py
+@@ -0,0 +1,390 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Pika H3 Flex (``Pika-Labs/Pika-H3-Flex``) t2va and fl2va on Neuron.
++
++Pika H3 Flex is MiniMax-H3 post-trained into a six-step sampler: the base MiniMax-H3 components
++plus a rank-128 LoRA adapter per checkpoint partition (``fl2va/adapter.safetensors`` on
++``transformer/`` for t2va and fl2va). What differs from ``NeuronMiniMaxH3Model``, following
++diffusers' ``PikaH3FlexModularPipeline``:
++
++- the adapter, merged into the TP-sharded DiT weights at load (``apply_pika_lora``);
++- the schedule: the adapters' fixed knots ``1000/750/500/250/100/40/0``, each scheduler pushing
++  them through its own shift (12 video, 3 audio) in float64 (``shift_provided_sigmas``);
++- the update: re-noising (``stochastic_sampling``): ``x0 = x + sigma * v``, then
++  ``x_next = (1 - sigma_next) * x0 + sigma_next * noise`` with fresh noise from the request's
++  generator, the video rows' first and the audio rows' second, every step;
++- the keyframe conditioning (``bf16_conditioning_v1``): the normalized keyframe latents are
++  rounded to bfloat16, and noised to ``t = 0.999`` with ``1 - t`` in double precision.
++
++The layout, text and vision conditioning, keyframe encode and the decodes are MiniMax-H3's.
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++import os
++
++import torch
++from diffusers.schedulers import MiniMaxH3Scheduler
++from safetensors import safe_open
++
++from sglang_neuron.diffusion.distributed.groups import (
++    get_tensor_model_parallel_rank,
++    get_tensor_model_parallel_world_size,
++)
++from sglang_neuron.diffusion.models.minimax_h3.neuron_minimax_h3 import (
++    NeuronMiniMaxH3Model,
++)
++from sglang_neuron.diffusion.stage_timing import StageMarks
++
++logger = logging.getLogger(__name__)
++
++# The released adapters' knots on the 1000 scale: six steps plus the terminal 0.
++PIKA_KNOTS = (1000, 750, 500, 250, 100, 40, 0)
++# Shorter schedules take every n-th knot, so each step still lands on a trained sigma. Six is the
++# release's contract; two and three are opt-in speed points.
++PIKA_STEP_KNOTS = {
++    6: PIKA_KNOTS,
++    3: PIKA_KNOTS[::2],
++    2: PIKA_KNOTS[::3],
++}
++PIKA_DEFAULT_STEPS = 6
++# The shifts the adapters were trained at.
++PIKA_VIDEO_SHIFT = 12.0
++PIKA_AUDIO_SHIFT = 3.0
++# The fl2va/t2va partition's adapter, relative to the checkpoint.
++PIKA_FL2VA_ADAPTER = os.path.join("fl2va", "adapter.safetensors")
++# The projections each adapter covers, in every DiT and token-refiner block.
++PIKA_TARGET_MODULES = ("to_q", "to_k", "to_v", "to_out.0", "ff.net.0.proj", "ff.net.2")
++
++
++def pika_knots(num_steps: int) -> tuple[int, ...]:
++    """The knots of a ``num_steps`` Pika schedule."""
++    try:
++        return PIKA_STEP_KNOTS[int(num_steps)]
++    except KeyError:
++        raise ValueError(
++            f"Pika H3 Flex runs {sorted(PIKA_STEP_KNOTS)} steps on its adapters' knots, "
++            f"got {num_steps}"
++        ) from None
++
++
++class PikaH3FlexScheduler(MiniMaxH3Scheduler):
++    """diffusers' ``MiniMaxH3Scheduler`` with Pika's ``shift_provided_sigmas`` and the Python-float
++    ``scale_noise`` of diffusers main; the installed diffusers predates both.
++
++    ``set_timesteps(sigmas=...)`` pushes the explicit sigmas through the shift in float64, then
++    casts to float32, as the few-step reference builds its schedule. The re-noising update itself
++    is ``renoise_update``, one graph for both schedules.
++    """
++
++    def set_timesteps(self, num_inference_steps=None, device=None, sigmas=None, **kwargs):
++        if sigmas is None:
++            return super().set_timesteps(num_inference_steps, device=device, **kwargs)
++        sigmas = torch.as_tensor(sigmas, dtype=torch.float64).flatten().cpu()
++        shift = float(self._shift)
++        sigmas = (shift * sigmas / (1 + (shift - 1) * sigmas)).to(torch.float32)
++        if sigmas.numel() < 2 or not bool((sigmas[1:] < sigmas[:-1]).all()) or sigmas[-1] != 0:
++            raise ValueError("`sigmas` must hold at least two strictly decreasing values ending at 0.0.")
++        self.sigmas = sigmas.to(device=device)
++        self.timesteps = (1.0 - sigmas[:-1]).to(device=device)
++        self.num_inference_steps = int(self.timesteps.numel())
++        self._step_index = None
++        self._begin_index = None
++
++    def scale_noise(self, sample, timestep, noise):
++        if not isinstance(timestep, torch.Tensor):
++            # A Python float keeps ``1 - t`` at double precision: ``1 - 0.999`` in float32 is 1.3e-5
++            # relative too small, which the bfloat16 forward amplifies.
++            return timestep * sample + (1.0 - timestep) * noise
++        return super().scale_noise(sample, timestep, noise)
++
++
++def renoise_update(
++    noise_pred,
++    audio_noise_pred,
++    video_rows,
++    audio_rows,
++    sigmas,
++    video_noise,
++    audio_noise,
++    condition_rows,
++    dtype,
++):
++    """The re-noising step (``MiniMaxH3Scheduler.step`` with ``stochastic_sampling``, float32) for
++    both schedules, and the DiT's next ``hidden_states`` and ``audio_hidden_states`` in ``dtype``.
++
++    ``sigmas`` is ``[2, 2]``: each schedule's ``(sigma, sigma_next)``. The conditioning rows (None
++    without keyframes) lead ``noise_pred`` and are never stepped.
++    """
++    num_condition = 0 if condition_rows is None else condition_rows.shape[0]
++    stepped = []
++    for index, (sample, velocity, noise) in enumerate(
++        (
++            (video_rows, noise_pred[0, num_condition:], video_noise),
++            (audio_rows, audio_noise_pred[0], audio_noise),
++        )
++    ):
++        sigma, sigma_next = sigmas[index].unbind()
++        denoised = sample + sigma * velocity.float()
++        stepped.append((1.0 - sigma_next) * denoised + sigma_next * noise)
++    video_rows, audio_rows = stepped
++    hidden_states = video_rows.to(dtype)
++    if condition_rows is not None:
++        hidden_states = torch.cat([condition_rows, hidden_states])
++    return video_rows, audio_rows, hidden_states[None], audio_rows[None].to(dtype)
++
++
++def _add_(param: torch.Tensor, delta: torch.Tensor) -> None:
++    """``param += delta`` in float32, stored in ``param``'s dtype. ``param`` may be a column view of
++    the fused QKV weight, so the write is in place."""
++    if tuple(delta.shape) != tuple(param.shape):
++        raise ValueError(f"LoRA delta {tuple(delta.shape)} does not match {tuple(param.shape)}")
++    param.copy_((param.float() + delta).to(param.dtype))
++
++
++def _lora_delta(f, key: str, rows=None, cols=None) -> torch.Tensor:
++    """``(lora_B[rows] @ lora_A[:, cols]).T`` of one PEFT module, in float32: the update of the
++    rank's storage-transposed ``[in, out]`` shard. Scale 1 (alpha = rank)."""
++    lora_a = f.get_slice(f"{key}.lora_A.default.weight")
++    lora_b = f.get_slice(f"{key}.lora_B.default.weight")
++    lora_a = lora_a[:, cols[0] : cols[1]] if cols is not None else lora_a[:]
++    lora_b = lora_b[rows[0] : rows[1]] if rows is not None else lora_b[:]
++    return (lora_b.float() @ lora_a.float()).T
++
++
++@torch.no_grad()
++def _apply_block_lora(f, block, prefix: str, tp_rank: int, attn_inner: int, ffn_inner: int, ffn_dim: int):
++    attn, ff = block.attn, block.ff
++    # Fused Q/K/V, column-parallel: rank r holds output rows [r*S, (r+1)*S) of each projection.
++    rows = (tp_rank * attn_inner, (tp_rank + 1) * attn_inner)
++    for index, proj in enumerate(("to_q", "to_k", "to_v")):
++        start = index * attn_inner
++        _add_(
++            attn.qkv_proj_weight[:, start : start + attn_inner],
++            _lora_delta(f, f"{prefix}.attn.{proj}", rows=rows),
++        )
++    # to_out.0, row-parallel: rank r holds input columns [r*S, (r+1)*S).
++    _add_(attn.o_proj_weight, _lora_delta(f, f"{prefix}.attn.to_out.0", cols=rows))
++    # ff.net.0.proj is [value(ffn); gate(ffn)]: rank r's up is value shard r, its gate shard TP + r.
++    value_rows = (tp_rank * ffn_inner, (tp_rank + 1) * ffn_inner)
++    gate_rows = (ffn_dim + value_rows[0], ffn_dim + value_rows[1])
++    _add_(ff.up_proj_weight, _lora_delta(f, f"{prefix}.ff.net.0.proj", rows=value_rows))
++    _add_(ff.gate_proj_weight, _lora_delta(f, f"{prefix}.ff.net.0.proj", rows=gate_rows))
++    # ff.net.2, row-parallel on its input.
++    _add_(ff.down_proj_weight, _lora_delta(f, f"{prefix}.ff.net.2", cols=value_rows))
++
++
++@torch.no_grad()
++def apply_pika_lora(transformer, adapter_path: str) -> int:
++    """Merge a Pika PEFT adapter into a loaded ``MiniMaxH3Transformer3DModel``'s rank shards, in
++    place, on the host (after ``load_weights``, before ``.to(device)``).
++
++    Each rank reads only the adapter slices its shards need and adds ``B @ A`` in float32 before
++    the bfloat16 store. Returns the number of blocks updated.
++    """
++    tp_rank = get_tensor_model_parallel_rank()
++    tp_size = get_tensor_model_parallel_world_size()
++    cfg = transformer.config
++    attn_inner = cfg.num_attention_heads // tp_size * cfg.attention_head_dim
++    ffn_inner = cfg.ffn_dim // tp_size
++    blocks = [
++        (f"token_refiner.refiner_blocks.{i}", block)
++        for i, block in enumerate(transformer.token_refiner.refiner_blocks)
++    ]
++    blocks += [(f"transformer_blocks.{i}", block) for i, block in enumerate(transformer.transformer_blocks)]
++    with safe_open(adapter_path, framework="pt", device="cpu") as f:
++        expected = {
++            f"{prefix}.{'attn.' if module.startswith('to_') else ''}{module}.lora_{ab}.default.weight"
++            for prefix, _ in blocks
++            for module in PIKA_TARGET_MODULES
++            for ab in "AB"
++        }
++        missing = expected - set(f.keys())
++        if missing:
++            raise ValueError(
++                f"{adapter_path} is not a Pika H3 Flex adapter for this DiT: {len(missing)} of "
++                f"its tensors are missing, e.g. {sorted(missing)[0]}"
++            )
++        for prefix, block in blocks:
++            _apply_block_lora(f, block, prefix, tp_rank, attn_inner, ffn_inner, cfg.ffn_dim)
++    return len(blocks)
++
++
++def _scheduler_flags(model_path: str, subfolder: str) -> dict:
++    path = os.path.join(model_path, subfolder, "scheduler_config.json")
++    if not os.path.isfile(path):
++        return {}
++    with open(path) as f:
++        return json.load(f)
++
++
++class NeuronPikaH3FlexModel(NeuronMiniMaxH3Model):
++    """Pika H3 Flex t2va and fl2va on Neuron: ``NeuronMiniMaxH3Model`` with the fl2va adapter
++    merged into the DiT and the six-step re-noising schedule.
++
++    ``model_path`` holds the MiniMax-H3 base components (``text_encoder``, ``transformer``,
++    ``vae``, ``audio_vae``) next to Pika's ``scheduler``/``audio_scheduler``, tokenizer, processor
++    and ``fl2va/adapter.safetensors`` (``tools/pika_h3_flex_tree.py`` links one).
++    """
++
++    def __init__(self, model_path: str, *, adapter_path: str | None = None, **kwargs):
++        super().__init__(model_path, **kwargs)
++        self.adapter_path = adapter_path or os.path.join(model_path, PIKA_FL2VA_ADAPTER)
++        if not os.path.isfile(self.adapter_path):
++            raise FileNotFoundError(
++                f"Pika H3 Flex needs its fl2va adapter at {self.adapter_path}"
++            )
++        local = os.path.isdir(model_path)
++        self.scheduler = PikaH3FlexScheduler.from_pretrained(
++            model_path, subfolder="scheduler", local_files_only=local
++        )
++        self.audio_scheduler = PikaH3FlexScheduler.from_pretrained(
++            model_path, subfolder="audio_scheduler", local_files_only=local
++        )
++        for subfolder, scheduler, trained in (
++            ("scheduler", self.scheduler, PIKA_VIDEO_SHIFT),
++            ("audio_scheduler", self.audio_scheduler, PIKA_AUDIO_SHIFT),
++        ):
++            flags = _scheduler_flags(model_path, subfolder)
++            if not flags.get("stochastic_sampling", True) or not flags.get("shift_provided_sigmas", True):
++                raise ValueError(
++                    f"{model_path}/{subfolder} is not a Pika H3 Flex scheduler (stochastic_sampling "
++                    "and shift_provided_sigmas must be set)"
++                )
++            if float(scheduler.config.shift) != trained:
++                raise ValueError(
++                    f"Pika H3 Flex's {subfolder} shift is {trained:g}, got {scheduler.config.shift}"
++                )
++        self._renoise_update = renoise_update
++        # The request's generator, for the per-step noise (set by generate).
++        self._generator: torch.Generator | None = None
++
++    def load_weights(self):
++        super().load_weights()
++        updated = apply_pika_lora(self.transformer, self.adapter_path)
++        # The AdaLN tables depend on weights the adapter does not touch, but a reload must not
++        # reuse tables of another model.
++        self._adaln_cache = None
++        logger.info("Pika H3 Flex: merged %s into %d DiT blocks", self.adapter_path, updated)
++
++    def compile_denoise_update(self, *args, **kwargs):
++        """Compile ``renoise_update``: eager device ops each launch a graph of their own."""
++        options = {**kwargs.pop("options", {}), "model_name": "pika_h3_flex_renoise_update"}
++        kwargs.setdefault("fullgraph", True)
++        kwargs.setdefault("dynamic", False)
++        self._renoise_update = torch.compile(renoise_update, *args, options=options, **kwargs)
++
++    def encode_keyframe(self, keyframe, latent_height, latent_width) -> torch.Tensor:
++        """MiniMax-H3's keyframe condition rounded to bfloat16 (``bf16_conditioning_v1``)."""
++        condition = super().encode_keyframe(keyframe, latent_height, latent_width)
++        return condition.to(torch.bfloat16).to(torch.float32)
++
++    @torch.no_grad()
++    def generate(self, prompt: str, *, generator=None, num_steps=None, **kwargs):
++        """``NeuronMiniMaxH3Model.generate`` on Pika's schedule; ``num_steps`` is 6 (the release),
++        3 or 2. The request's ``generator`` also draws every step's fresh noise."""
++        num_steps = int(num_steps or PIKA_DEFAULT_STEPS)
++        pika_knots(num_steps)  # Refuse before any rank starts the encodes.
++        if generator is None:
++            generator = torch.Generator().manual_seed(0)
++        self._generator = generator
++        try:
++            video, audio, metrics = super().generate(
++                prompt, generator=generator, num_steps=num_steps, **kwargs
++            )
++        finally:
++            self._generator = None
++        metrics["task"] = f"pika {metrics['task']}"
++        return video, audio, metrics
++
++    def denoise(self, prompt_embeds, layout, video_rows, audio_rows, num_steps, marks=None):
++        """Pika's re-noising loop, one compiled DiT forward and one compiled update per step.
++
++        The fresh noise is drawn on the host from the request's generator in the reference's
++        order (each step's video rows, then its audio rows), before the loop, so the host still
++        queues the steps without waiting on them; each step's noise is copied as it is queued.
++        """
++        position_ids, token_tags, video_indices, audio_indices, text_indices, num_condition, _ = (
++            layout
++        )
++        sigmas = [knot / 1000.0 for knot in pika_knots(num_steps)]
++        self.scheduler.set_timesteps(sigmas=sigmas)
++        self.audio_scheduler.set_timesteps(sigmas=sigmas)
++        num_evals = len(self.scheduler.timesteps)
++
++        from diffusers.modular_pipelines.minimax_h3.modular_pipeline import MINIMAX_H3_AUDIO_TAG
++
++        timestep_indices = (token_tags == MINIMAX_H3_AUDIO_TAG).long()
++        timestep_indices[video_indices[:num_condition]] = 2
++        dit_inputs = {
++            "encoder_hidden_states": prompt_embeds.to(self.dtype).to(self.device),
++            "timestep_indices": timestep_indices.to(self.device),
++            "token_tags": token_tags.to(self.device),
++            "position_ids": position_ids.float().to(self.device),
++            "video_indices": video_indices.to(self.device),
++            "audio_indices": audio_indices.to(self.device),
++            "text_indices": text_indices.to(self.device),
++        }
++        timesteps = self._step_timesteps(num_condition > 0)
++        cached = None
++        if self.transformer.config.adaln_cache:
++            cached = self._cached_block_modulations(num_condition > 0, timesteps)
++
++        generated_shape = (video_rows.shape[0] - num_condition, video_rows.shape[1])
++        generator = self._generator
++        noise = []
++        for _ in range(num_evals):
++            video_noise = torch.randn(generated_shape, generator=generator, dtype=torch.float32)
++            audio_noise = torch.randn(audio_rows.shape, generator=generator, dtype=torch.float32)
++            noise.append((video_noise, audio_noise))
++
++        condition_rows = None
++        if num_condition:
++            condition_rows = video_rows[:num_condition].to(self.dtype).to(self.device)
++        hidden_states = video_rows.to(self.dtype)[None].to(self.device)
++        audio_hidden_states = audio_rows[None].to(self.dtype).to(self.device)
++        video_rows = video_rows[num_condition:].to(self.device)
++        audio_rows = audio_rows.to(self.device)
++        step_sigmas = torch.stack(
++            [
++                torch.stack([self.scheduler.sigmas[:-1], self.scheduler.sigmas[1:]], dim=-1),
++                torch.stack(
++                    [self.audio_scheduler.sigmas[:-1], self.audio_scheduler.sigmas[1:]], dim=-1
++                ),
++            ],
++            dim=1,
++        )
++        step_sigmas = [step.to(self.device) for step in step_sigmas]
++        marks = marks or StageMarks(device_events=False)
++        step_marks = [marks.mark()]
++        device_noise = None
++        for index, timestep in enumerate(timesteps):
++            block_modulations = (
++                cached[index] if cached is not None else self.block_modulations(timestep)
++            )
++            noise_pred, audio_noise_pred = self.transformer(
++                hidden_states=hidden_states,
++                audio_hidden_states=audio_hidden_states,
++                timestep=timestep,
++                block_modulations=block_modulations,
++                return_dict=False,
++                **dit_inputs,
++            )
++            # The last step's sigma_next is 0, so its noise only has to be finite: reuse the
++            # previous step's device copy rather than copying one more.
++            if device_noise is None or index < num_evals - 1:
++                device_noise = tuple(t.to(self.device) for t in noise[index])
++            video_rows, audio_rows, hidden_states, audio_hidden_states = self._renoise_update(
++                noise_pred,
++                audio_noise_pred,
++                video_rows,
++                audio_rows,
++                step_sigmas[index],
++                *device_noise,
++                condition_rows,
++                self.dtype,
++            )
++            step_marks.append(marks.mark())
++        video_rows, audio_rows = video_rows.cpu(), audio_rows.cpu()
++        return video_rows, audio_rows, step_marks
+diff --git a/sglang_neuron/diffusion/platform.py b/sglang_neuron/diffusion/platform.py
+index 0f0301b..5ad0a24 100644
+--- a/sglang_neuron/diffusion/platform.py
++++ b/sglang_neuron/diffusion/platform.py
+@@ -110,7 +110,10 @@ def _apply_env_profiles(model_path: str | None) -> None:
+     """
+     from sglang_neuron.diffusion import env_profiles
+     from sglang_neuron.diffusion.model_index import read_model_index
+-    from sglang_neuron.diffusion.models.minimax_h3 import MINIMAX_H3_CLASS_NAME
++    from sglang_neuron.diffusion.models.minimax_h3 import (
++        MINIMAX_H3_CLASS_NAME,
++        PIKA_H3_FLEX_CLASS_NAME,
++    )
+     from sglang_neuron.diffusion.models.wan2_2.checkpoint import (
+         WAN22_A14B_CLASS_NAMES,
+         is_wan22_a14b,
+@@ -120,6 +123,8 @@ def _apply_env_profiles(model_path: str | None) -> None:
+     profile = {
+         "FluxPipeline": env_profiles.FLUX1_DEV,
+         MINIMAX_H3_CLASS_NAME: env_profiles.MINIMAX_H3,
++        # MiniMax-H3 with merged adapters: the same graphs.
++        PIKA_H3_FLEX_CLASS_NAME: env_profiles.MINIMAX_H3,
+         "LingBotWorldCausalDMDPipeline": env_profiles.LINGBOT_WORLD,
+     }.get(class_name)
+     if class_name in WAN22_A14B_CLASS_NAMES and is_wan22_a14b(model_path, class_name):
+diff --git a/sglang_neuron/diffusion/plugin.py b/sglang_neuron/diffusion/plugin.py
+index a07383a..f96dad5 100644
+--- a/sglang_neuron/diffusion/plugin.py
++++ b/sglang_neuron/diffusion/plugin.py
+@@ -18,8 +18,15 @@ def register() -> None:
+ 
+     from sglang_neuron.diffusion.flux3_action.pipeline import NeuronFlux3ActionPipeline
+     from sglang_neuron.diffusion.flux_pipeline import NeuronFluxPipeline
+-    from sglang_neuron.diffusion.minimax_h3_pipeline import NeuronMiniMaxH3Pipeline
+-    from sglang_neuron.diffusion.models.minimax_h3 import MINIMAX_H3_HF_PATHS
++    from sglang_neuron.diffusion.minimax_h3_pipeline import (
++        NeuronMiniMaxH3Pipeline,
++        NeuronPikaH3FlexModularPipeline,
++        NeuronPikaH3FlexPipeline,
++    )
++    from sglang_neuron.diffusion.models.minimax_h3 import (
++        MINIMAX_H3_HF_PATHS,
++        PIKA_H3_FLEX_HF_PATHS,
++    )
+     from sglang_neuron.diffusion.models.wan2_2.wan_pipeline import (
+         NeuronWanI2VPipeline,
+         NeuronWanPipeline,
+@@ -45,6 +52,26 @@ def register() -> None:
+         model_detectors=[lambda probe: probe == h3_class],
+         overwrite=True,
+     )
++    # Pika H3 Flex: the Hub ID (and a directory of its basename) resolves to the registry's
++    # PikaH3FlexPipeline name, a directory of any other name by its modular_model_index class.
++    # Registered after MiniMax-H3, so its detector is probed first.
++    pika_classes = {
++        cls.pipeline_name.lower() for cls in (NeuronPikaH3FlexPipeline, NeuronPikaH3FlexModularPipeline)
++    }
++    register_pipeline(
++        NeuronPikaH3FlexModularPipeline,
++        sampling_param_cls=NeuronPikaH3FlexModularPipeline.sampling_params_cls,
++        pipeline_config_cls=NeuronPikaH3FlexModularPipeline.pipeline_config_cls,
++        overwrite=True,
++    )
++    register_pipeline(
++        NeuronPikaH3FlexPipeline,
++        sampling_param_cls=NeuronPikaH3FlexPipeline.sampling_params_cls,
++        pipeline_config_cls=NeuronPikaH3FlexPipeline.pipeline_config_cls,
++        hf_model_paths=list(PIKA_H3_FLEX_HF_PATHS),
++        model_detectors=[lambda probe: probe in pika_classes],
++        overwrite=True,
++    )
+     # SGLang's own TP / SP / CFG groups on the Neuron layout; the models use them (distributed.groups).
+     diffusion_mesh_rank_order.register(HookRegistry, HookType.AROUND)
+     # The Wan2.2 A14B Hub IDs (and local directories of that basename) resolve to the Neuron
+diff --git a/tests/test_pika_h3_flex.py b/tests/test_pika_h3_flex.py
+new file mode 100644
+index 0000000..ae3770e
+--- /dev/null
++++ b/tests/test_pika_h3_flex.py
+@@ -0,0 +1,154 @@
++# SPDX-License-Identifier: Apache-2.0
++"""CPU checks of the Pika H3 Flex port (no Neuron device, no checkpoint).
++
++- ``apply_pika_lora`` on shards built by the DiT's own weight loaders reassembles to
++  ``W + B @ A`` for every TP rank (Q/K/V fused, o-proj, the FFN's value/gate halves and down).
++- ``PikaH3FlexScheduler`` matches diffusers main's ``shift_provided_sigmas`` grid, and
++  ``renoise_update`` matches its ``stochastic_sampling`` step, conditioning rows untouched.
++
++Run with ``TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest tests/test_pika_h3_flex.py``.
++"""
++
++import os
++import tempfile
++from types import SimpleNamespace
++
++import pytest
++import torch
++from safetensors import safe_open
++from safetensors.torch import save_file
++
++from sglang_neuron.diffusion.distributed.tp_loaders import col_weight_loader, row_weight_loader
++from sglang_neuron.diffusion.models.minimax_h3 import pika_h3_flex
++from sglang_neuron.diffusion.vn.utils.shard_loaders import fused_qkv_weight_loader
++
++HEADS, HEAD_DIM, DIM, FFN, RANK, TP = 8, 4, 24, 48, 3, 4
++
++
++def _checkpoint(prefixes):
++    g = torch.Generator().manual_seed(0)
++    base, lora = {}, {}
++    inner = HEADS * HEAD_DIM
++    shapes = {
++        "attn.to_q": (inner, DIM),
++        "attn.to_k": (inner, DIM),
++        "attn.to_v": (inner, DIM),
++        "attn.to_out.0": (DIM, inner),
++        "ff.net.0.proj": (2 * FFN, DIM),
++        "ff.net.2": (DIM, FFN),
++    }
++    for prefix in prefixes:
++        for name, (out_f, in_f) in shapes.items():
++            base[f"{prefix}.{name}.weight"] = torch.randn(out_f, in_f, generator=g)
++            lora[f"{prefix}.{name}.lora_A.default.weight"] = torch.randn(RANK, in_f, generator=g)
++            lora[f"{prefix}.{name}.lora_B.default.weight"] = torch.randn(out_f, RANK, generator=g)
++    return base, lora
++
++
++def _shard_block(f, prefix, tp_rank):
++    """One block's shards as the DiT's loaders build them (float32 for an exact check)."""
++    inner = HEADS // TP * HEAD_DIM
++    fi = FFN // TP
++    qkv = fused_qkv_weight_loader(inner, inner, shard_dim=1, num_shards=TP, is_storage_transposed=True)
++    proj = col_weight_loader(fi, 2 * TP)
++    sl = lambda name: f.get_slice(f"{prefix}.{name}.weight")  # noqa: E731
++    attn = SimpleNamespace(
++        qkv_proj_weight=qkv.load([sl("attn.to_q"), sl("attn.to_k"), sl("attn.to_v")], tp_rank),
++        o_proj_weight=row_weight_loader(inner, TP).load([sl("attn.to_out.0")], tp_rank),
++    )
++    ff = SimpleNamespace(
++        up_proj_weight=proj.load([sl("ff.net.0.proj")], tp_rank),
++        gate_proj_weight=proj.load([sl("ff.net.0.proj")], TP + tp_rank),
++        down_proj_weight=row_weight_loader(fi, TP).load([sl("ff.net.2")], tp_rank),
++    )
++    return SimpleNamespace(attn=attn, ff=ff)
++
++
++@pytest.mark.parametrize("tp_rank", range(TP))
++def test_lora_merge_matches_dense(tp_rank, monkeypatch):
++    prefixes = ["token_refiner.refiner_blocks.0", "transformer_blocks.0", "transformer_blocks.1"]
++    base, lora = _checkpoint(prefixes)
++    with tempfile.TemporaryDirectory() as tmp:
++        base_path, lora_path = os.path.join(tmp, "base.safetensors"), os.path.join(tmp, "a.safetensors")
++        save_file(base, base_path)
++        save_file(lora, lora_path)
++        with safe_open(base_path, "pt") as f:
++            blocks = [_shard_block(f, p, tp_rank) for p in prefixes]
++        merged = {k: v + lora[k[: -len(".weight")] + ".lora_B.default.weight"] @ lora[k[: -len(".weight")] + ".lora_A.default.weight"] for k, v in base.items()}
++        save_file({k: v.contiguous() for k, v in merged.items()}, base_path)
++        with safe_open(base_path, "pt") as f:
++            expected = [_shard_block(f, p, tp_rank) for p in prefixes]
++
++        transformer = SimpleNamespace(
++            config=SimpleNamespace(num_attention_heads=HEADS, attention_head_dim=HEAD_DIM, ffn_dim=FFN),
++            token_refiner=SimpleNamespace(refiner_blocks=[blocks[0]]),
++            transformer_blocks=blocks[1:],
++        )
++        monkeypatch.setattr(pika_h3_flex, "get_tensor_model_parallel_rank", lambda: tp_rank)
++        monkeypatch.setattr(pika_h3_flex, "get_tensor_model_parallel_world_size", lambda: TP)
++        assert pika_h3_flex.apply_pika_lora(transformer, lora_path) == 3
++
++    for got, want in zip(blocks, expected):
++        for part in ("attn", "ff"):
++            for name, tensor in vars(getattr(want, part)).items():
++                torch.testing.assert_close(getattr(getattr(got, part), name), tensor, rtol=1e-5, atol=1e-5)
++
++
++def _reference_sigmas(knots, shift):
++    """diffusers main ``MiniMaxH3Scheduler.set_timesteps(sigmas=...)`` with ``shift_provided_sigmas``."""
++    sigmas = torch.as_tensor([k / 1000.0 for k in knots], dtype=torch.float64)
++    return (shift * sigmas / (1 + (shift - 1) * sigmas)).to(torch.float32)
++
++
++@pytest.mark.parametrize("steps", [6, 3, 2])
++@pytest.mark.parametrize("shift", [12.0, 3.0])
++def test_schedule(steps, shift):
++    scheduler = pika_h3_flex.PikaH3FlexScheduler(shift=shift)
++    scheduler.set_shift(shift)
++    knots = pika_h3_flex.pika_knots(steps)
++    scheduler.set_timesteps(sigmas=[k / 1000.0 for k in knots])
++    torch.testing.assert_close(scheduler.sigmas, _reference_sigmas(knots, shift), rtol=0, atol=0)
++    torch.testing.assert_close(scheduler.timesteps, 1 - scheduler.sigmas[:-1], rtol=0, atol=0)
++    assert len(scheduler.timesteps) == steps
++
++
++def test_scale_noise_double_precision():
++    scheduler = pika_h3_flex.PikaH3FlexScheduler(shift=12.0)
++    x, n = torch.randn(4, 5), torch.randn(4, 5)
++    torch.testing.assert_close(scheduler.scale_noise(x, 0.999, n), 0.999 * x + (1.0 - 0.999) * n, rtol=0, atol=0)
++
++
++def test_renoise_update_matches_reference():
++    g = torch.Generator().manual_seed(1)
++    num_condition, rows, ch, audio_rows, audio_ch = 3, 10, 6, 7, 4
++    video = torch.randn(rows, ch, generator=g)
++    audio = torch.randn(audio_rows, audio_ch, generator=g)
++    noise_pred = torch.randn(1, num_condition + rows, ch, generator=g).bfloat16()
++    audio_pred = torch.randn(1, audio_rows, audio_ch, generator=g).bfloat16()
++    vn, an = torch.randn(rows, ch, generator=g), torch.randn(audio_rows, audio_ch, generator=g)
++    cond = torch.randn(num_condition, ch, generator=g).bfloat16()
++    sig = torch.tensor([[0.9, 0.6], [0.5, 0.2]])
++    v_next, a_next, hidden, audio_hidden = pika_h3_flex.renoise_update(
++        noise_pred, audio_pred, video, audio, sig, vn, an, cond, torch.bfloat16
++    )
++    # diffusers main stochastic_sampling step, float32.
++    want_v = (1 - 0.6) * (video + 0.9 * noise_pred[0, num_condition:].float()) + 0.6 * vn
++    want_a = (1 - 0.2) * (audio + 0.5 * audio_pred[0].float()) + 0.2 * an
++    torch.testing.assert_close(v_next, want_v)
++    torch.testing.assert_close(a_next, want_a)
++    torch.testing.assert_close(hidden[0, :num_condition], cond, rtol=0, atol=0)
++    torch.testing.assert_close(hidden[0, num_condition:], want_v.bfloat16(), rtol=0, atol=0)
++    torch.testing.assert_close(audio_hidden[0], want_a.bfloat16(), rtol=0, atol=0)
++    # The terminal step returns x0.
++    sig = torch.tensor([[0.04, 0.0], [0.01, 0.0]])
++    gen_pred = noise_pred[:, num_condition:]
++    v_last, *_ = pika_h3_flex.renoise_update(gen_pred, audio_pred, video, audio, sig, vn, an, None, torch.bfloat16)
++    torch.testing.assert_close(v_last, video + 0.04 * gen_pred[0].float())
++
++
++def test_step_counts():
++    assert pika_h3_flex.pika_knots(6) == (1000, 750, 500, 250, 100, 40, 0)
++    assert pika_h3_flex.pika_knots(3) == (1000, 500, 100, 0)
++    assert pika_h3_flex.pika_knots(2) == (1000, 250, 0)
++    with pytest.raises(ValueError):
++        pika_h3_flex.pika_knots(4)
+diff --git a/tools/pika_h3_flex_tree.py b/tools/pika_h3_flex_tree.py
+new file mode 100644
+index 0000000..9f9c259
+--- /dev/null
++++ b/tools/pika_h3_flex_tree.py
+@@ -0,0 +1,104 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: Apache-2.0
++"""Link a Pika H3 Flex checkpoint directory for the Neuron pipeline from a MiniMax-H3 download and
++a Pika-H3-Flex download.
++
++Pika's Hub repo holds the adapters, schedulers, tokenizer, processor and configs; the weights of
++its base components are MiniMax-H3's (the release pins the base revision). The Neuron pipeline
++loads one directory, so this links:
++
++- from MiniMax-H3: ``text_encoder``, ``transformer``, ``vae``, ``audio_vae`` (the weights), and
++  ``tokenizer`` and ``processor``: Pika's are a transformers-5 repackaging of the same Qwen3-VL
++  tokenization and preprocessing ("behavior is unchanged", its notice says), which the
++  transformers SGLang-Neuron pins does not read;
++- from Pika-H3-Flex: ``modular_model_index.json`` (which selects the Pika pipeline),
++  ``scheduler``, ``audio_scheduler`` (shift 12 / 3, re-noising), ``fl2va`` (the adapter and its
++  manifest) and the license files.
++
++It also writes ``model_index.json``: the modular index's class (``PikaH3FlexModularPipeline``) and
++the components of the t2va/fl2va partition, in diffusers' ``[library, class]`` form. SGLang's
++loader checks that every component an index names is present, and this partition has no
++``transformer_ref`` (ref2va's).
++
++The links are relative, so the tree works wherever the parent directory is mounted.
++
++    python tools/pika_h3_flex_tree.py --minimax-h3 /data/models/MiniMax-H3 \
++        --pika /data/models/Pika-H3-Flex --out /data/models/Pika-H3-Flex-Neuron
++"""
++
++import argparse
++import json
++import os
++import sys
++
++BASE_COMPONENTS = ("text_encoder", "transformer", "vae", "audio_vae")
++BASE_CONFIGS = ("tokenizer", "processor")
++PIKA_ENTRIES = (
++    "modular_model_index.json",
++    "scheduler",
++    "audio_scheduler",
++    "fl2va",
++    "LICENSE",
++    "NOTICE",
++    "README.md",
++    "THIRD_PARTY_NOTICES.md",
++    "SHA256SUMS",
++)
++REQUIRED = ("modular_model_index.json", "scheduler", "audio_scheduler", "fl2va/adapter.safetensors")
++
++
++def _link(src: str, dst: str) -> None:
++    rel = os.path.relpath(src, os.path.dirname(dst))
++    if os.path.lexists(dst):
++        os.remove(dst)
++    os.symlink(rel, dst)
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--minimax-h3", required=True, help="MiniMax-H3 download (its base components)")
++    ap.add_argument("--pika", required=True, help="Pika-H3-Flex download")
++    ap.add_argument("--out", required=True, help="the directory to link")
++    args = ap.parse_args()
++    mm, pika, out = (os.path.abspath(p) for p in (args.minimax_h3, args.pika, args.out))
++
++    for entry in REQUIRED:
++        if not os.path.exists(os.path.join(pika, entry)):
++            print(f"error: {pika} has no {entry}", file=sys.stderr)
++            return 1
++    with open(os.path.join(pika, "modular_model_index.json")) as f:
++        if json.load(f).get("_class_name") != "PikaH3FlexModularPipeline":
++            print(f"error: {pika} is not a Pika H3 Flex download", file=sys.stderr)
++            return 1
++    for component in BASE_COMPONENTS:
++        path = os.path.join(mm, component)
++        if not os.path.isdir(path) or not any(n.endswith(".safetensors") for n in os.listdir(path)):
++            print(f"error: {mm}/{component} holds no weights", file=sys.stderr)
++            return 1
++
++    os.makedirs(out, exist_ok=True)
++    for component in BASE_COMPONENTS:
++        _link(os.path.join(mm, component), os.path.join(out, component))
++    for entry in BASE_CONFIGS:
++        _link(os.path.join(mm, entry), os.path.join(out, entry))
++    for entry in PIKA_ENTRIES:
++        src = os.path.join(pika, entry)
++        if os.path.exists(src):
++            _link(src, os.path.join(out, entry))
++    with open(os.path.join(pika, "modular_model_index.json")) as f:
++        modular = json.load(f)
++    index = {k: v for k, v in modular.items() if k.startswith("_") and k != "_blocks_class_name"}
++    for name, spec in modular.items():
++        if isinstance(spec, list) and len(spec) == 3 and os.path.exists(os.path.join(out, name)):
++            index[name] = spec[:2]
++    index_path = os.path.join(out, "model_index.json")
++    if os.path.lexists(index_path):
++        os.remove(index_path)
++    with open(index_path, "w") as f:
++        json.dump(index, f, indent=2)
++    print(f"linked {out}: {sorted(k for k in index if not k.startswith('_'))}")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

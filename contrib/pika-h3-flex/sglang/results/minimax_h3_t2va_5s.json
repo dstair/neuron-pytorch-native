@@ -1,0 +1,223 @@
+[
+ {
+  "run": 0,
+  "duration": "5",
+  "steps": 6,
+  "wall_s": 531.45,
+  "video_shape": [
+   124,
+   768,
+   1344,
+   3
+  ],
+  "audio_shape": [
+   2,
+   165600
+  ],
+  "video_mean": 109.08192978777726,
+  "video_std": 47.366484353286445,
+  "metrics": {
+   "request_id": null,
+   "stages": {
+    "TextEncodingStage": 43479.09375,
+    "ImageVAEEncodingStage": 0.006453000009059906,
+    "DenoisingStage": 302852.03125,
+    "DecodingStage": 183814.140625,
+    "AudioDecodingStage": 37.357340812683105,
+    "Scheduler.return_result.spill_arrays": 165.9245490000103,
+    "Scheduler.return_result.spill_cuda": 0.08227900002566457,
+    "SchedulerClient.materialize_file_refs": 133.1299290000061
+   },
+   "denoising_stages": [
+    "DenoisingStage"
+   ],
+   "steps": [
+    273011.09375,
+    832.1443481445312,
+    837.77294921875,
+    837.8880615234375,
+    837.8028564453125
+   ],
+   "total_duration_ms": 530229.0480669999,
+   "warmup_failed": false,
+   "memory_snapshots": {
+    "before_forward": {
+     "allocated_mb": 17249.35,
+     "reserved_mb": 17548.0,
+     "peak_allocated_mb": 17249.35,
+     "peak_reserved_mb": 17548.0,
+     "peak_host_anon_mb": 9058.0
+    },
+    "after_forward": {
+     "allocated_mb": 17343.1,
+     "reserved_mb": 18298.0,
+     "peak_allocated_mb": 17906.11,
+     "peak_reserved_mb": 18298.0,
+     "peak_host_anon_mb": 11881.45
+    }
+   }
+  }
+ },
+ {
+  "run": 1,
+  "duration": "5",
+  "steps": 6,
+  "wall_s": 6.66,
+  "video_shape": [
+   124,
+   768,
+   1344,
+   3
+  ],
+  "audio_shape": [
+   2,
+   165600
+  ],
+  "video_mean": 109.08192978777726,
+  "video_std": 47.366484353286445,
+  "metrics": {
+   "request_id": null,
+   "stages": {
+    "TextEncodingStage": 62.88818740844726,
+    "ImageVAEEncodingStage": 0.007786000147461891,
+    "DenoisingStage": 4232.0693359375,
+    "DecodingStage": 1121.7421875,
+    "AudioDecodingStage": 33.31282186508178,
+    "Scheduler.return_result.spill_arrays": 167.8013060000012,
+    "Scheduler.return_result.spill_cuda": 0.07030599999779952,
+    "SchedulerClient.materialize_file_refs": 139.2933469999207
+   },
+   "denoising_stages": [
+    "DenoisingStage"
+   ],
+   "steps": [
+    868.990234375,
+    833.146728515625,
+    838.0046997070312,
+    837.5713500976562,
+    837.7994995117188
+   ],
+   "total_duration_ms": 5519.515228000046,
+   "warmup_failed": false,
+   "memory_snapshots": {
+    "before_forward": {
+     "allocated_mb": 17343.1,
+     "reserved_mb": 18298.0,
+     "peak_allocated_mb": 17343.1,
+     "peak_reserved_mb": 18298.0,
+     "peak_host_anon_mb": 11881.5
+    },
+    "after_forward": {
+     "allocated_mb": 17343.1,
+     "reserved_mb": 18370.0,
+     "peak_allocated_mb": 17939.12,
+     "peak_reserved_mb": 18370.0,
+     "peak_host_anon_mb": 12130.4
+    }
+   }
+  }
+ },
+ {
+  "run": 2,
+  "duration": "5",
+  "steps": 50,
+  "wall_s": 46.74,
+  "video_shape": [
+   124,
+   768,
+   1344,
+   3
+  ],
+  "audio_shape": [
+   2,
+   165600
+  ],
+  "video_mean": 126.19236940018328,
+  "video_std": 47.40299694906215,
+  "metrics": {
+   "request_id": null,
+   "stages": {
+    "TextEncodingStage": 58.90147018432617,
+    "ImageVAEEncodingStage": 0.004362000152468681,
+    "DenoisingStage": 42779.8828125,
+    "DecodingStage": 1086.1759033203125,
+    "AudioDecodingStage": 34.25139808654785,
+    "Scheduler.return_result.spill_arrays": 171.92157399995267,
+    "Scheduler.return_result.spill_cuda": 0.07691700011491776,
+    "SchedulerClient.materialize_file_refs": 139.64258199985125
+   },
+   "denoising_stages": [
+    "DenoisingStage"
+   ],
+   "steps": [
+    858.0424194335938,
+    836.8369750976562,
+    837.89013671875,
+    837.8599853515625,
+    837.7863159179688,
+    837.564697265625,
+    838.8512573242188,
+    840.09716796875,
+    841.4642333984375,
+    843.643798828125,
+    845.3179321289062,
+    848.600341796875,
+    852.5978393554688,
+    851.9014892578125,
+    858.5554809570312,
+    858.8447265625,
+    857.4651489257812,
+    861.9278564453125,
+    861.0140991210938,
+    861.6637573242188,
+    863.984619140625,
+    865.7691040039062,
+    868.8319702148438,
+    872.7926025390625,
+    875.7114868164062,
+    875.8216552734375,
+    878.2463989257812,
+    880.3943481445312,
+    880.6687622070312,
+    886.1845703125,
+    883.5748291015625,
+    876.3692626953125,
+    880.8021240234375,
+    879.7051391601562,
+    883.9478759765625,
+    883.9269409179688,
+    882.5521240234375,
+    884.3156127929688,
+    887.365966796875,
+    886.4833374023438,
+    890.6026611328125,
+    890.6373291015625,
+    893.04931640625,
+    888.5524291992188,
+    894.794921875,
+    886.2901611328125,
+    893.4020385742188,
+    895.6243286132812,
+    895.6939697265625
+   ],
+   "total_duration_ms": 44005.68623900017,
+   "warmup_failed": false,
+   "memory_snapshots": {
+    "before_forward": {
+     "allocated_mb": 17343.1,
+     "reserved_mb": 18370.0,
+     "peak_allocated_mb": 17343.1,
+     "peak_reserved_mb": 18370.0,
+     "peak_host_anon_mb": 12130.4
+    },
+    "after_forward": {
+     "allocated_mb": 18168.1,
+     "reserved_mb": 19250.0,
+     "peak_allocated_mb": 18733.11,
+     "peak_reserved_mb": 19250.0,
+     "peak_host_anon_mb": 12131.09
+    }
+   }
+  }
+ }
+]

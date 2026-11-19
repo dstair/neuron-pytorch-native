@@ -7,6 +7,10 @@ to AWS Trainium (trn2), on branch `pika-h3-flex`.
 first-frame i2v (FL2VA), image-reference (ref2va), lip-sync (audio reference),
 portrait, and 15s long-form, all with decoded 32 kHz stereo audio.
 
+> **New (2026-11-19): SGLang-Neuron port, ~10x faster.** Pika t2va 5 s in **7.6 s** (vs 82 s),
+> fl2va in 8.3 s, 10 s clips in 20.8 s, on PyTorch Native (TP8xCP8). See **[sglang/README.md](sglang/README.md)**.
+> It does not yet cover ref2va or 15 s; the vLLM-Omni port below still does.
+
 ## Start here
 
 - **[docs/STATUS.md](docs/STATUS.md)** — customer asks vs evidence, measured
