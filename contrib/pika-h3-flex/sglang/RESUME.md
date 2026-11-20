@@ -102,6 +102,29 @@ FP8 FFN v1 (+ConvRot): memory -1.1 GB/core, step -0.8%. **FP8 FFN v2 (fp8_linear
   restamped) after v2b. An old 2026-11-19 `probe15` container (text-encoder offload test,
   collectives bootstrap failure) is unrelated; its log is `/data/logs/probe15_20261119.log`.
 
+## nkilib (~/dev/nki-library, image nkilib) tried 21:00-21:45 UTC
+- **Fused FP8 MLP (`core/mlp/mlp.py`, `QuantizationType.ROW`)**, `tools/nkilib_fp8_mlp.py`:
+  `float8_e4m3fn` weights are rejected on trn2 at trace time ("not supported on this target
+  (TRN2 and earlier) ... set UNSAFE_FP8FNCAST=1"); with `UNSAFE_FP8FNCAST=1` (exact here: weights
+  clamped to +-240) it fails in `_evict_gate_res_tile` (`mlp_cte_basic_projection.py:922`,
+  IndexError on `hidden_scales_sbuf_list`): the ROW gate/up path requires an already-FP8 hidden
+  input with packed row scales (`mlpp_input_has_packed_scale`, i.e. `rmsnorm_quant` output) and
+  allocates no scales for a BF16 input. Its BF16 mode: 2.47 ms wall, rel 0.0029 (= the DiT's).
+  Not pursued: it would need our own activation quantization into nkilib's packed layout, for a
+  small gain over v2b (1.84x).
+- **Ring attention (`experimental/attention/ring_attention_fwd.py`, `ring_attention_spmd_fwd`,
+  online softmax)**, harness `RING_IMPL=nkilib`: works on trn2, exact at 13632 rows/rank with
+  real gains (0 non-finite, max_err 0.017-0.023), 105-108 ms warm vs the plugin const-max kernel's
+  91-101 ms. **No pad-key support**, and its LSE output (`training=True`, which would allow an
+  exact pad correction) needs rows/rank % 128 == 0 (13632 is not): unusable as is, since the DiT
+  pads to a multiple of 16 with 0-15 prompt-dependent pad keys.
+- Ring in-model probe (`probe15b`, blocks 0/36/44) was killed before its DiT finished compiling
+  (in favour of the nkilib test). The all-47-block probe does not fit (NRT_RESOURCE).
+- **Is the ring worth it at all?** A/B at 10 s in tree `/data/sgl-probe2` (`queue29.sh`): `r10ring`
+  (ring, as shipped): steps 2.60-2.72 s, warm denoise 16.5 s, wall 22.5 s (this tree's DiT
+  recompiled; README's run: 2.50 s steps). `r10gath` (`PIKA_RING_MAX_LOCAL_ROWS=0`, gathered K/V
+  everywhere) running.
+
 ## In flight (box queue, 20:57 UTC; instance expected to be lost ~05:30 UTC 2026-11-21)
 `queue26.sh`: `probe15b` (15 s, `PIKA_RING_PROBE=1 PIKA_RING_PROBE_BLOCKS=0,36,44`, tree
 `/data/sgl-probe2`, cache `/data/cache_probe2`; all-47-block probe = NRT_RESOURCE) ->

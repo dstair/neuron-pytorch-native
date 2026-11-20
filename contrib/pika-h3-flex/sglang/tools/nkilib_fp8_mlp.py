@@ -75,7 +75,14 @@ for mode in modes:
     try:
         out = f(xd).cpu()
     except Exception as error:  # compile/runtime limits on trn2: report and go on
-        print(f"MODE {mode} rows={rows} FAILED: {type(error).__name__}: {str(error)[:600]}", flush=True)
+        import traceback
+
+        chain, e = [], error
+        while e is not None:
+            chain.append(f"{type(e).__name__}: {str(e)[-1500:]}")
+            e = e.__cause__ or e.__context__
+        print(f"MODE {mode} rows={rows} FAILED: " + " <- ".join(reversed(chain[-3:])), flush=True)
+        traceback.print_exc()
         continue
     times = []
     for _ in range(6):
