@@ -1,12 +1,64 @@
+diff --git a/sglang_neuron/diffusion/kernels/flux/__pycache__/adaln_quant.cpython-39.pyc b/sglang_neuron/diffusion/kernels/flux/__pycache__/adaln_quant.cpython-39.pyc
+new file mode 100644
+index 0000000..d86d124
+Binary files /dev/null and b/sglang_neuron/diffusion/kernels/flux/__pycache__/adaln_quant.cpython-39.pyc differ
+diff --git a/sglang_neuron/diffusion/kernels/flux/adaln_quant.py b/sglang_neuron/diffusion/kernels/flux/adaln_quant.py
+index dcb6eae..1626acc 100644
+--- a/sglang_neuron/diffusion/kernels/flux/adaln_quant.py
++++ b/sglang_neuron/diffusion/kernels/flux/adaln_quant.py
+@@ -84,6 +84,10 @@ class AdaLNQuantKernelArgs(nl.NKIObject):
+         round_gated_product (bool): Round ``gate * hidden`` to the compute dtype before the
+             residual add, as a separate compute-dtype multiply and add would.
+         fold_mul (bool): RMSNorm without a residual folds ``* mul`` into the norm.
++        int8_out (bool): ROW quant only: allocate the packed ``[..., H + 4]`` output as int8 bytes
++            (written through an FP8 view), so no FP8 tensor crosses into the framework. On trn2
++            torch-neuronx rejects ``float8_e4m3fn`` graph values; FP8 consumers (``fp8_linear_v2``
++            with ``prequantized=True``) read the bytes back as E4M3.
+     """
+ 
+     norm_type: NormType = NormType.LAYER_NORM
+@@ -93,6 +97,7 @@ class AdaLNQuantKernelArgs(nl.NKIObject):
+     fold_rows: bool = False
+     round_gated_product: bool = False
+     fold_mul: bool = True
++    int8_out: bool = False
+ 
+     def __post_init__(self):
+         kernel_assert(
+@@ -203,7 +208,12 @@ def adaln_quant_kernel(
+         out_dtype = hidden.dtype
+ 
+     out_tensor_proc_shape = _collapse_shape_major_dimensions(out_tensor_shape)
+-    out_tensor_hbm = nl.ndarray(out_tensor_shape, dtype=out_dtype, buffer=nl.shared_hbm)
++    out_bytes_hbm = None
++    if kargs.is_row_quant() and kargs.int8_out:
++        out_bytes_hbm = nl.ndarray(out_tensor_shape, dtype=nl.int8, buffer=nl.shared_hbm)
++        out_tensor_hbm = out_bytes_hbm.view(out_dtype)
++    else:
++        out_tensor_hbm = nl.ndarray(out_tensor_shape, dtype=out_dtype, buffer=nl.shared_hbm)
+ 
+     # Fused gated residual add: the un-normalized ``residual + gate * hidden`` sum is stored to its
+     # own bf16 HBM output (the block's carried residual) alongside the normalized/quantized output.
+@@ -250,8 +260,8 @@ def adaln_quant_kernel(
+         )
+ 
+     if residual != None:
+-        return residual_out_hbm, out_tensor_hbm
+-    return out_tensor_hbm
++        return residual_out_hbm, (out_bytes_hbm if out_bytes_hbm != None else out_tensor_hbm)
++    return out_bytes_hbm if out_bytes_hbm != None else out_tensor_hbm
+ 
+ 
+ def _collapse_shape_major_dimensions(shape: tuple[int, ...]) -> tuple[int, int]:
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/__pycache__/minimax_h3_transformer.cpython-39.pyc b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/minimax_h3_transformer.cpython-39.pyc
 new file mode 100644
-index 0000000..3ed49b2
+index 0000000..9b1d133
 Binary files /dev/null and b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/minimax_h3_transformer.cpython-39.pyc differ
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex.cpython-39.pyc b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex.cpython-39.pyc
 index 3753285..1ece3be 100644
 Binary files a/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex.cpython-39.pyc and b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex.cpython-39.pyc differ
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
-index 45726f1..eeb48e3 100644
+index 45726f1..3dd190e 100644
 --- a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
 +++ b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
 @@ -7,6 +7,7 @@ rank's CP slice of the packed sequence, 1/TP of it per rank under ``tp_sequence_
@@ -17,7 +69,7 @@ index 45726f1..eeb48e3 100644
  from dataclasses import dataclass
  
  import torch
-@@ -65,7 +66,15 @@ _RING_MAX_SCORE_NATS = 255.0
+@@ -65,7 +66,20 @@ _RING_MAX_SCORE_NATS = 255.0
  # Longest per-rank sequence the ring kernel is run at. On trn2 TP8 x CP8 it returns non-finite
  # output at a 15 s request's ~13.6k rows a rank (and is exact at 10 s's ~9.8k); the gathered-K/V
  # path is exact at both. Past this the blocks attend over gathered K/V.
@@ -28,13 +80,18 @@ index 45726f1..eeb48e3 100644
 +# max |ring - gathered| over its finite entries, max |gathered|) into its ``ring_probe`` buffer
 +# (running max over the request). Read it with ``ring_probe_report``.
 +_RING_PROBE = os.environ.get("PIKA_RING_PROBE") == "1"
++# PIKA_FP8_PREQUANT=1: the AdaLN kernel quantizes the FP8 FFN's input (packed E4M3 rows) instead
++# of the FFN's first kernel. Off: measured at 4736 rows, AdaLN ROW + prequantized FFN 2.204 ms vs
++# AdaLN + FFN 2.150 ms (the AdaLN pays 0.12 ms for the quantize, the FFN saves 0.055 ms: its own
++# quantize overlaps its matmuls).
++_FP8_PREQUANT = os.environ.get("PIKA_FP8_PREQUANT", "0") == "1"
 +# PIKA_RING_PROBE_BLOCKS: comma list of DiT block indices to probe (default all); every probed
 +# block adds a ring kernel to the DiT graph, and all 47 together do not fit a 15 s NEFF in HBM.
 +_RING_PROBE_BLOCKS = {int(b) for b in os.environ.get("PIKA_RING_PROBE_BLOCKS", "").split(",") if b.strip()}
  
  _FP32_MODULES = frozenset(DiffusersMiniMaxH3Transformer3DModel._keep_in_fp32_modules)
  
-@@ -135,15 +144,16 @@ class MiniMaxH3SwiGLU(nn.Module):
+@@ -135,15 +149,16 @@ class MiniMaxH3SwiGLU(nn.Module):
  
      @torch.no_grad()
      def quantize_fp8(self, rotate: bool) -> None:
@@ -55,8 +112,13 @@ index 45726f1..eeb48e3 100644
          self.register_buffer("fp8_upgate", packed)
          self.register_buffer("fp8_upgate_scales", scales)
          packed, scales = pack_weight(down, rotate=rotate)
-@@ -155,12 +165,12 @@ class MiniMaxH3SwiGLU(nn.Module):
+@@ -153,14 +168,17 @@ class MiniMaxH3SwiGLU(nn.Module):
+         for name in ("gate_proj_weight", "up_proj_weight", "down_proj_weight"):
+             delattr(self, name)
          self.fp8 = True
++        # Without rotation the FFN input can arrive already quantized from the AdaLN kernel
++        # (``takes_prequantized``): ``MiniMaxH3Block`` asks norm2 for packed E4M3 rows.
++        self.takes_prequantized = not rotate
  
      def _forward_fp8(self, x: torch.Tensor) -> torch.Tensor:
 -        from sglang_neuron.diffusion.quantization.fp8_linear import fp8_linear
@@ -73,7 +135,7 @@ index 45726f1..eeb48e3 100644
  
      def forward(self, x: torch.Tensor, sp_lengths: tuple[int, int] | None = None) -> torch.Tensor:
          # SP: rows are independent, so the padded gathered rows go through untrimmed.
-@@ -242,12 +252,31 @@ class MiniMaxH3Attention(nn.Module):
+@@ -242,12 +260,31 @@ class MiniMaxH3Attention(nn.Module):
  
          self.scale = 1.0 / (head_dim**0.5)
          self.ring_bound_holds = True
@@ -105,7 +167,7 @@ index 45726f1..eeb48e3 100644
      def forward(
          self,
          hidden_states: torch.Tensor,
-@@ -279,28 +308,18 @@ class MiniMaxH3Attention(nn.Module):
+@@ -279,28 +316,18 @@ class MiniMaxH3Attention(nn.Module):
  
          # Both paths return d-major [B, N, D, S], the layout o_proj takes. The row count is static
          # per graph, so this picks one path per compiled shape.
@@ -145,7 +207,24 @@ index 45726f1..eeb48e3 100644
  
          out = o_proj(attn, self.o_proj_weight, self.o_proj_bias)
          if sp_lengths is not None:
-@@ -563,6 +582,9 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -463,6 +490,8 @@ class MiniMaxH3Block(nn.Module):
+             row_indices=adaln_indices,
+         )
+         attn_out = self.attn(h, rotary_emb, kv_valid, num_pad, sp_lengths)
++        # An FP8 FFN takes norm2's output quantized per row by the AdaLN kernel itself (packed
++        # E4M3 + fp32 scale bytes): its first kernel then only loads it.
+         hidden_states, h = adaln_modulate(
+             attn_out,
+             self._mul(self.norm2, scale_mlp),
+@@ -472,6 +501,7 @@ class MiniMaxH3Block(nn.Module):
+             residual=hidden_states,
+             gate=gate_msa,
+             row_indices=adaln_indices,
++            row_quant=getattr(self.ff, "takes_prequantized", False) and _FP8_PREQUANT,
+         )
+         ff_out = self.ff(h, sp_lengths)
+         gate_mlp = gate_mlp.index_select(0, adaln_indices)
+@@ -563,6 +593,9 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          self.transformer_blocks = nn.ModuleList(
              [MiniMaxH3Block(cfg) for _ in range(cfg.num_layers)]
          )
@@ -155,7 +234,7 @@ index 45726f1..eeb48e3 100644
  
          self.norm_out = MiniMaxH3AdaLayerNormOut(
              hidden_size=dim, time_embed_dim=cfg.time_embed_dim, eps=cfg.final_norm_eps
-@@ -795,3 +817,16 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -795,3 +828,16 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          exact = [i for i, b in enumerate(self.transformer_blocks) if not b.attn.ring_bound_holds]
          if self.cp_size > 1 and exact:
              logger.info("Blocks %s attend over gathered K/V: the ring bound does not hold.", exact)
@@ -192,12 +271,78 @@ index 82f2e22..8f71a4e 100644
          if long_request:
              self._park("transformer")
          self._unpark("vae")
+diff --git a/sglang_neuron/diffusion/quantization/__pycache__/adaln_kernels.cpython-39.pyc b/sglang_neuron/diffusion/quantization/__pycache__/adaln_kernels.cpython-39.pyc
+new file mode 100644
+index 0000000..7145bc3
+Binary files /dev/null and b/sglang_neuron/diffusion/quantization/__pycache__/adaln_kernels.cpython-39.pyc differ
 diff --git a/sglang_neuron/diffusion/quantization/__pycache__/fp8_linear.cpython-39.pyc b/sglang_neuron/diffusion/quantization/__pycache__/fp8_linear.cpython-39.pyc
 new file mode 100644
-index 0000000..2fb71e5
+index 0000000..a3cc7d4
 Binary files /dev/null and b/sglang_neuron/diffusion/quantization/__pycache__/fp8_linear.cpython-39.pyc differ
+diff --git a/sglang_neuron/diffusion/quantization/adaln_kernels.py b/sglang_neuron/diffusion/quantization/adaln_kernels.py
+index 55dfd20..0e27309 100644
+--- a/sglang_neuron/diffusion/quantization/adaln_kernels.py
++++ b/sglang_neuron/diffusion/quantization/adaln_kernels.py
+@@ -91,6 +91,7 @@ def adaln_modulate(
+     round_gated_product: bool = False,
+     fold_mul: bool = True,
+     row_indices: torch.Tensor | None = None,
++    row_quant: bool = False,
+ ):
+     """Fused ``Norm(residual + gate * hidden) * mul + add`` with an unfused fallback.
+ 
+@@ -111,6 +112,10 @@ def adaln_modulate(
+     When ``residual`` is ``None`` (the plain case), normalizes ``hidden`` directly and returns the
+     modulated tensor, with the same leading dims as ``hidden``.
+ 
++    ``row_quant``: the modulated tensor comes back per-row FP8 quantized, packed as int8 bytes
++    ``[..., H + 4]``: legacy E4M3 values (max 240) and the fp32 dequant scale ``amax / 240`` in the
++    last 4 bytes (``pack_rows_fp8``), for ``fp8_linear_v2(..., prequantized=True)``.
++
+     When ``residual`` is given (the fused gated-residual case), ``hidden`` is the sub-layer output
+     and the kernel first computes ``residual + gate * hidden`` in the compute dtype (``gate`` — same
+     per-batch/shared layout as ``mul`` — may be ``None`` for a plain add). It returns
+@@ -118,6 +123,17 @@ def adaln_modulate(
+     and ``modulated`` is the normalized activation.
+     """
+     have_residual = residual is not None
++    if row_quant and not _can_use_adaln_kernel(hidden, norm_type):
++        from sglang_neuron.diffusion.quantization.fp8_linear import pack_rows_fp8
++
++        result = adaln_modulate(
++            hidden, mul, add, eps=eps, norm_type=norm_type, ocp=ocp, residual=residual, gate=gate,
++            fold_rows=fold_rows, round_gated_product=round_gated_product, fold_mul=fold_mul,
++            row_indices=row_indices,
++        )
++        if have_residual:
++            return result[0], pack_rows_fp8(result[1])
++        return pack_rows_fp8(result)
+     if not _can_use_adaln_kernel(hidden, norm_type):
+         if row_indices is not None:
+             # The fallback has no gather: expand the tables it was given. Same test as the
+@@ -157,16 +173,18 @@ def adaln_modulate(
+             "rms_norm": NormType.RMS_NORM,
+             "none": NormType.NO_NORM,
+         }[norm_type],
+-        quantization_type=QuantizationType.NONE,
++        quantization_type=QuantizationType.ROW if row_quant else QuantizationType.NONE,
+         eps=eps,
+         fold_rows=fold_rows,
+         round_gated_product=round_gated_product,
+         fold_mul=fold_mul,
++        int8_out=row_quant,
+     )
+     from sglang_neuron.diffusion.neuron_api import wrap_nki_kernel
+ 
+     launch = wrap_nki_kernel(adaln_quant_kernel, supported_lnc=(1, 2))
+-    dtype_mode = DtypeMode.OCP if ocp else DtypeMode.NON_OCP
++    # ROW quant: legacy E4M3 (max 240), the format fp8_linear_v2 and trn2's PE take.
++    dtype_mode = DtypeMode.OCP if ocp and not row_quant else DtypeMode.NON_OCP
+ 
+     hidden_3d = hidden.unsqueeze(0) if hidden.dim() == 2 else hidden
+     hidden_dim = hidden_3d.shape[-1]
 diff --git a/sglang_neuron/diffusion/quantization/fp8_linear.py b/sglang_neuron/diffusion/quantization/fp8_linear.py
-index 0e03037..f4b1ae6 100644
+index 0e03037..8a6a47c 100644
 --- a/sglang_neuron/diffusion/quantization/fp8_linear.py
 +++ b/sglang_neuron/diffusion/quantization/fp8_linear.py
 @@ -27,6 +27,7 @@ there at 1.30-1.69x over BF16 per projection); the rotation is new.
@@ -229,7 +374,7 @@ index 0e03037..f4b1ae6 100644
              m0 = (block * shards + shard) * block_m
              # The rotated, quantized activation, transposed once for every output tile.
              x_transposed = nl.ndarray((128, K128, block_m), dtype=nl.float8_e4m3, buffer=nl.sbuf)
-@@ -240,6 +244,192 @@ def fp8_linear_launcher():
+@@ -240,6 +244,224 @@ def fp8_linear_launcher():
      return wrap_nki_kernel(_kernel(), supported_lnc=(2,))
  
  
@@ -238,9 +383,33 @@ index 0e03037..f4b1ae6 100644
 +    import nki.isa as nisa
 +    import nki.language as nl
 +
-+    def quantize_block(x, m0, valids, rows_q, row_scales, rotate, h_tile):
++    def load_prequantized_block(x, m0, valids, rows_q, row_scales):
++        """``x`` is int8 bytes ``[M, K + 4]``: legacy E4M3 rows and their fp32 dequant scale in
++        the last 4 bytes (``pack_rows_fp8``, the AdaLN kernel's ROW output). DMA only."""
++        Kp = x.shape[1]
++        K = Kp - 4
++        for mt in range(len(valids)):
++            valid = valids[mt]
++            r0 = m0 + mt * 128
++            if valid < 128:
++                # The rows past M never reach the output; keep them finite.
++                nisa.memset(dst=rows_q[:, mt, :], value=0.0)
++                nisa.memset(dst=row_scales[:, mt : mt + 1], value=1.0)
++            nisa.dma_copy(
++                dst=rows_q[:valid, mt, :],
++                src=x.ap(dtype=nl.float8_e4m3, pattern=[[Kp, valid], [1, K]], offset=r0 * Kp),
++            )
++            nisa.dma_copy(
++                dst=row_scales[:valid, mt : mt + 1],
++                src=x.ap(dtype=nl.float32, pattern=[[Kp // 4, valid], [1, 1]], offset=r0 * (Kp // 4) + K // 4),
++            )
++
++    def quantize_block(x, m0, valids, rows_q, row_scales, rotate, h_tile, prequantized=False):
 +        """Load, (rotate,) and quantize one block's row tiles into ``rows_q[:, mt, :]`` (row-major
 +        E4M3) and ``row_scales[:, mt]``: DMA, Vector (and PE when rotating) work only."""
++        if prequantized:
++            load_prequantized_block(x, m0, valids, rows_q, row_scales)
++            return
 +        K = x.shape[1]
 +        K128 = K // 128
 +        for mt in range(len(valids)):
@@ -360,14 +529,19 @@ index 0e03037..f4b1ae6 100644
 +    @nki.jit
 +    def fp8_linear_v2_kernel(
 +        x, packed_weight, weight_scale, hadamard, m_tiles: int = 4, rotate: bool = False, out_n: int = 0,
-+        swiglu: bool = False,
++        swiglu: bool = False, prequantized: bool = False,
 +    ):
 +        """Any ``M``: each LNC core takes a contiguous run of 128-row tiles (core 0 the odd one),
 +        in blocks of ``m_tiles`` (a shorter last block, a partial last tile). Two activation slots:
 +        block b+1 is quantized (DMA + Vector) while block b's matmuls run, and transposed on the
 +        PE right after them. ``swiglu``: the weight's 512-column stripes are ``[up | gate]`` halves
-+        (:func:`pack_swiglu_weight`) and the output is ``silu(gate) * up``, ``N / 2`` wide."""
++        (:func:`pack_swiglu_weight`) and the output is ``silu(gate) * up``, ``N / 2`` wide.
++        ``prequantized``: ``x`` is already per-row E4M3, packed as int8 ``[M, K + 4]``
++        (:func:`pack_rows_fp8`); it is loaded as is (no rotation)."""
 +        M, K = x.shape
++        if prequantized:
++            K = K - 4
++            assert not rotate, "a prequantized input cannot be rotated"
 +        P, K128, N = packed_weight.shape
 +        assert P == 128 and K128 * 128 == K and K % 256 == 0 and N % 512 == 0
 +        assert weight_scale.shape == (128, N)
@@ -398,12 +572,15 @@ index 0e03037..f4b1ae6 100644
 +        x_t = [nl.ndarray((128, K128, m_tiles * 128), dtype=nl.float8_e4m3, buffer=nl.sbuf) for _ in range(2)]
 +        row_scales = [nl.ndarray((128, m_tiles), dtype=nl.float32, buffer=nl.sbuf) for _ in range(2)]
 +        if len(blocks) > 0:
-+            quantize_block(x, blocks[0][0], blocks[0][1], rows_q[0], row_scales[0], rotate, h_tile)
++            quantize_block(x, blocks[0][0], blocks[0][1], rows_q[0], row_scales[0], rotate, h_tile, prequantized)
 +            transpose_block(rows_q[0], x_t[0], len(blocks[0][1]), K128)
 +        for b in range(len(blocks)):
 +            slot = b % 2
 +            if b + 1 < len(blocks):
-+                quantize_block(x, blocks[b + 1][0], blocks[b + 1][1], rows_q[1 - slot], row_scales[1 - slot], rotate, h_tile)
++                quantize_block(
++                    x, blocks[b + 1][0], blocks[b + 1][1], rows_q[1 - slot], row_scales[1 - slot], rotate, h_tile,
++                    prequantized,
++                )
 +            matmul_block(x_t[slot], row_scales[slot], blocks[b][0], blocks[b][1], packed_weight, weight_scale, result, out_n, swiglu)
 +            if b + 1 < len(blocks):
 +                transpose_block(rows_q[1 - slot], x_t[1 - slot], len(blocks[b + 1][1]), K128)
@@ -422,7 +599,7 @@ index 0e03037..f4b1ae6 100644
  # --- host side -----------------------------------------------------------------------------------
  
  
-@@ -331,6 +521,7 @@ def fp8_linear(
+@@ -331,6 +553,7 @@ def fp8_linear(
      m_tiles: int = 4,
      sequential_rows: bool | None = None,
      reuse_stationary: bool = False,
@@ -430,7 +607,7 @@ index 0e03037..f4b1ae6 100644
  ) -> torch.Tensor:
      """``x @ W`` for ``x`` ``[M, K]`` BF16 on the device (any ``M``: rows are padded to the
      kernel's ``512 * m_tiles`` / 2-core granularity and cropped), ``[M, out_n]`` BF16."""
-@@ -348,5 +539,45 @@ def fp8_linear(
+@@ -348,5 +571,68 @@ def fp8_linear(
      out = fp8_linear_launcher()(
          x.contiguous(), packed, scales, hadamard, m_tiles=m_tiles, rotate=rotate, out_n=out_n,
          sequential_rows=sequential_rows, reuse_stationary=reuse_stationary,
@@ -466,6 +643,7 @@ index 0e03037..f4b1ae6 100644
 +    out_n: int = 0,
 +    swiglu: bool = False,
 +    m_tiles: int = 4,
++    prequantized: bool | None = None,
 +) -> torch.Tensor:
 +    """``x @ W`` (or, with ``swiglu``, ``silu(x @ W_gate) * (x @ W_up)`` for a
 +    :func:`pack_swiglu_weight` weight) for a BF16 ``[M, K]`` ``x``, any ``M``, with no padding or
@@ -473,9 +651,31 @@ index 0e03037..f4b1ae6 100644
 +    rotate = hadamard is not None
 +    if hadamard is None:
 +        hadamard = scales  # unused; any tensor fills the slot
++    if prequantized is None:
++        prequantized = x.dtype == torch.int8  # pack_rows_fp8 bytes
 +    return fp8_linear_v2_launcher()(
-+        x.contiguous(), packed, scales, hadamard, m_tiles=m_tiles, rotate=rotate, out_n=out_n, swiglu=swiglu
++        x.contiguous(), packed, scales, hadamard, m_tiles=m_tiles, rotate=rotate, out_n=out_n, swiglu=swiglu,
++        prequantized=prequantized,
 +    )
++
++
++def pack_rows_fp8(x: torch.Tensor, min_scale: float = 1e-6) -> torch.Tensor:
++    """Per-row E4M3 quantization packed as int8 bytes ``[..., K + 4]``: the values (legacy E4M3 and
++    E4M3FN share every code up to 240) and the fp32 dequant scale ``amax / 240`` in the last 4
++    bytes. The layout of the AdaLN kernel's ROW output (``int8_out``) and nkilib's
++    ``rmsnorm_quant``; host reference and fallback."""
++    x32 = x.float()
++    scale = (x32.abs().amax(dim=-1, keepdim=True) / FP8_MAX).clamp_min(min_scale)
++    values = (x32 * scale.reciprocal()).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn).view(torch.int8)
++    return torch.cat([values, scale.contiguous().view(torch.int8)], dim=-1)
++
++
++def unpack_rows_fp8(packed: torch.Tensor) -> torch.Tensor:
++    """The float32 ``[..., K]`` a :func:`pack_rows_fp8` tensor stands for."""
++    K = packed.shape[-1] - 4
++    values = packed[..., :K].contiguous().view(torch.float8_e4m3fn).float()
++    scale = packed[..., K:].contiguous().view(torch.float32)
++    return values * scale
 diff --git a/tests/test_fp8_linear.py b/tests/test_fp8_linear.py
 index e60a249..3e42b43 100644
 --- a/tests/test_fp8_linear.py
