@@ -102,10 +102,20 @@ FP8 FFN v1 (+ConvRot): memory -1.1 GB/core, step -0.8%. **FP8 FFN v2 (fp8_linear
   restamped) after v2b. An old 2026-11-19 `probe15` container (text-encoder offload test,
   collectives bootstrap failure) is unrelated; its log is `/data/logs/probe15_20261119.log`.
 
-## In flight (box queue, 18:55 UTC)
-`queue23.sh` (v2b check/profile, core 8) -> `queue24.sh` (15 s ring probe, all cores).
-Held: `r2vimg10` (ref2va images, residency schedule `2c05e92`, `queue19.sh` killed before start;
-restart with `setsid nohup /data/bench/queue19.sh` after removing its `while` wait line).
+## In flight (box queue, 20:57 UTC; instance expected to be lost ~05:30 UTC 2026-11-21)
+`queue26.sh`: `probe15b` (15 s, `PIKA_RING_PROBE=1 PIKA_RING_PROBE_BLOCKS=0,36,44`, tree
+`/data/sgl-probe2`, cache `/data/cache_probe2`; all-47-block probe = NRT_RESOURCE) ->
+`queue27.sh`: (1) `tools/nkilib_fp8_mlp.py 4736 {row,bf16}` (nkilib fused MLP with
+`QuantizationType.ROW`, logs `nkimlp_{row,bf16}.log`, profile `/data/prof/summ_nkimlp_row.json`);
+(2) `RING_IMPL=nkilib GAIN_BLOCK=44 ring_sweep.py 13632 9824` (nkilib
+`ring_attention_spmd_fwd`, online softmax; log `ring_nki.log`).
+Held: `r2vimg10` (ref2va images, residency schedule `2c05e92`).
+
+## Backups (2026-11-20 20:54 UTC)
+`s3://dstair-neuron-models-ap-southeast-4/pika-h3-flex-videos/box_backup/backup_20261120T2054.tgz`
+(box scripts, `/data/sgl-exp` + `/data/sgl-probe2` trees, logs, profile summaries) and
+`.../sgl-pika-scratch-20261120T2054.bundle` (`git clone` it: the scratch plugin repo, base
+`2e1961f` = image plugin). Local copies in `~/dev/pika-h3-box-backup/`.
 
 ## Open (priority order)
 3. FP8 kernel speed: ~140 TFLOPS ceiling ≈ BF16; needs a `neuron-profile` capture of the kernel NEFF

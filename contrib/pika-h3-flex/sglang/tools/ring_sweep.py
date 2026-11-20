@@ -12,7 +12,9 @@
 # 7 heads x 128 = the DiT's per-TP-rank shape at TP8. Env: HEADS (7), SCALE_IN (1.0, input std),
 # NUM_PAD (0, zero pad keys ending the sequence on the last rank of the ring), GAIN_BLOCK (unset:
 # plain randn; N: Q and K RMS-normalized and scaled by DiT block N's QK-norm gains, TP rank 0's
-# heads, from /models/MiniMax-H3/transformer, as the DiT feeds the kernel).
+# heads, from /models/MiniMax-H3/transformer, as the DiT feeds the kernel), RING_IMPL (plugin:
+# the const-max kernel the DiT uses; nkilib: nkilib.experimental ring_attention_spmd_fwd, online
+# softmax, no pad-key support, so NUM_PAD must be 0).
 import os, sys, time
 
 import torch
@@ -72,12 +74,29 @@ def draw(r, rows):
     return q.bfloat16(), k.bfloat16(), v.bfloat16()
 
 
+impl = os.environ.get("RING_IMPL", "plugin")
+if impl == "nkilib":
+    assert num_pad == 0, "nkilib ring attention has no pad-key support"
+    from nkilib.experimental.attention.ring_attention_fwd import ring_attention_spmd_fwd
+
+    from sglang_neuron.diffusion.neuron_api import wrap_nki_kernel
+
+    nkilib_ring = wrap_nki_kernel(ring_attention_spmd_fwd, supported_lnc=(2,))
+
+    def attend(q, k, v):
+        # [B, S, N, D] token-major -> [B, N, S, D]; the kernel returns [B, N, S, D]: to d-major.
+        q, k, v = (t.transpose(1, 2).contiguous() for t in (q, k, v))
+        out = nkilib_ring(q, k, v, replica_groups=groups, num_workers=ring_size, softmax_scale=scale,
+                          use_causal_mask=False, training=False, tp_q=True, tp_k=True)
+        out = out[0] if isinstance(out, (tuple, list)) else out
+        return out.transpose(-1, -2)
+else:
+    def attend(q, k, v):
+        return _ring_attend(q, k, v, groups, ring_size, scale, num_pad)
+
 for rows in [int(a) for a in sys.argv[1:]]:
     q, k, v = draw(rank, rows)
-    f = torch.compile(
-        lambda q, k, v: _ring_attend(q, k, v, groups, ring_size, scale, num_pad),
-        backend="neuron", fullgraph=True, dynamic=False,
-    )
+    f = torch.compile(attend, backend="neuron", fullgraph=True, dynamic=False)
     t = time.time()
     out = f(q.to(dev), k.to(dev), v.to(dev)).cpu().float()  # d-major [1, H, D, rows]
     first_s = time.time() - t
@@ -104,6 +123,6 @@ for rows in [int(a) for a in sys.argv[1:]]:
     first_bad = [int(torch.nonzero(bad_rows[h])[0]) if bad_rows[h].any() else -1 for h in range(H)]
     if rank not in REPORT and not (~finite).any():
         continue
-    print(f"RING rank={rank} rows={rows} world={world} ring={ring_size} heads={H} pad={num_pad} "
+    print(f"RING impl={impl} rank={rank} rows={rows} world={world} ring={ring_size} heads={H} pad={num_pad} "
           f"nonfinite={int((~finite).sum())}/{finite.numel()} bad_rows_per_head={bad_rows.sum(1).tolist()} "
           f"first_bad_row_per_head={first_bad}{msg} first={first_s:.0f}s warm={warm_s * 1e3:.1f}ms", flush=True)
