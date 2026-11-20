@@ -175,6 +175,52 @@ stepped. Requests are SGLang's: `task: ref2va`, `conditions: [{type: video|video
 role: reference, uri}]`. The image adds ffmpeg (`Dockerfile`): SGLang probes reference media
 with ffprobe.
 
+## FP8 W8A8 FFN, with optional ConvRot rotation
+
+`quantization/fp8_linear.py` ports the vLLM-Omni study's Trainium2 FP8 kernel (legacy E4M3,
+per-row dynamic activation scales, per-output-channel weight scales, `double_row` matmul) and
+**fuses ConvRot's rotation into it**: each activation row tile is transposed, multiplied by the
+256x256 regular Hadamard on the PE (two accumulating matmuls per group), then quantized; weights
+are rotated at load (`W' = H^T W`). On in the DiT's 50 FFNs with
+`--pipeline-config '{"transformer_overrides": {"fp8_ffn": true, "fp8_rotation": true}}'`
+(`fp8_skip_blocks` keeps chosen blocks BF16); packed after the Pika adapter merge.
+
+Kernel, one core, real block-25 weights, a 5 s request's per-rank shape (4736 rows), fenced
+medians (`fp8_bench.py`, `results/fp8_kernel_bench_5s_shapes.json`):
+
+| | BF16 | FP8 | FP8 + rotation |
+|---|---|---|---|
+| up+gate [5376→3584] | 1.55 ms | 1.50 ms | 1.80 ms |
+| down [1792→5376] | 0.78 ms | 0.80 ms | 0.93 ms |
+| whole FFN (BF16: fused nkilib MLP) | 2.47 ms | 2.41 ms | 2.84 ms |
+| error vs FP32, whole FFN | 0.29% | 6.2% | 6.1% |
+| kernel vs its host reference | | 0.17% | 0.17% |
+
+End to end, Pika t2va 5 s, 6 steps, **4 seeds**, each vs the BF16 output of the same seed
+(`results/fp8_ffn_quality_vs_bf16_4seeds.jsonl`, `results/fp8_grid.jpg`):
+
+| | denoise (warm) | device memory / core | video PSNR | SSIM | audio envelope corr |
+|---|---|---|---|---|---|
+| BF16 | 5.33 s | 12.18 GB | — | — | — |
+| FP8 FFN | 5.28 s | 11.10 GB | 19.3 dB | 0.791 | 0.71 |
+| FP8 FFN + rotation | 5.40 s | 11.10 GB | 19.8 dB | 0.793 | 0.78 |
+
+Every output is clean: the same scene and composition, with details differing as a different
+sample would (H3's sampling is chaotic: Pika's own 3-step output scores 17.7 dB against its
+6-step one). For scale, vLLM-Omni's ConvRot page measures 12.6 dB (INT8) and 16.6 dB (ConvRot
+INT8) against BF16 on 50-step H3.
+
+**Rotation does little for FP8.** It is what makes INT8 work (per-row INT8 error 3.6% → 1.1% on
+outlier channels), but FP8's error is relative to each value (~3.6% for E4M3's 3-bit mantissa,
+whatever the magnitude), so spreading outliers does not change it
+(`tests/test_fp8_linear.py::test_rotation_helps_int8_not_fp8`). Measured: +0.5 dB mean PSNR over
+4 seeds (better on 3, worse on 1), for 2% more denoise time. trn2's PE has no INT8 matmul
+(`nki.isa` accepts FP8/BF16/FP16/TF32/FP32), so ConvRot's INT8 path is not available.
+
+**What FP8 buys here is memory (~1.1 GB a core), not speed**, at this request size: each core
+gets only ~4.7k rows, where the FP8 kernel's per-tile quantize/transpose work cancels the 2x
+matmul (the vLLM-Omni study measured 1.69x at 37.9k rows).
+
 ## Known gaps / next steps
 
 1. **ref2va image references** (2048-px short edge each, ~7k rows + ~7k vision tokens) and

@@ -296,10 +296,18 @@ index 69e6fcf..d328c69 100644
 +PIKA_H3_FLEX_PIPELINE_NAME = "PikaH3FlexPipeline"
 +PIKA_H3_FLEX_HF_PATHS = ("Pika-Labs/Pika-H3-Flex",)
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/encoders.py b/sglang_neuron/diffusion/models/minimax_h3/encoders.py
-index fdb0b46..cd4d80f 100644
+index fdb0b46..dd78f62 100644
 --- a/sglang_neuron/diffusion/models/minimax_h3/encoders.py
 +++ b/sglang_neuron/diffusion/models/minimax_h3/encoders.py
-@@ -553,11 +553,25 @@ class NeuronQwen3VLTextModel(nn.Module):
+@@ -2,6 +2,7 @@
+ """MiniMax-H3's Qwen3-VL conditioning encoder on Neuron, TP-sharded on the ``vn`` NF ops: the
+ counterpart of diffusers' ``get_qwen3vl_prompt_embeds``, with the vision tower for keyframes."""
+ 
++import datetime
+ import logging
+ import os
+ from collections import namedtuple
+@@ -553,11 +554,25 @@ class NeuronQwen3VLTextModel(nn.Module):
      """The vocab-sharded embedding and the first ``num_layers`` Qwen3-VL text blocks, with no
      final norm."""
  
@@ -327,7 +335,7 @@ index fdb0b46..cd4d80f 100644
              self.embed_tokens = VocabDimShardedEmbedding(
                  config.vocab_size, config.hidden_size, dtype=dtype, tp_group=tp_group
              )
-@@ -572,6 +586,7 @@ class NeuronQwen3VLTextModel(nn.Module):
+@@ -572,6 +587,7 @@ class NeuronQwen3VLTextModel(nn.Module):
              )
          else:
              self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, dtype=dtype)
@@ -335,7 +343,7 @@ index fdb0b46..cd4d80f 100644
          self.layers = nn.ModuleList(
              [
                  NeuronQwen3VLDecoderLayer(
-@@ -584,7 +599,9 @@ class NeuronQwen3VLTextModel(nn.Module):
+@@ -584,7 +600,9 @@ class NeuronQwen3VLTextModel(nn.Module):
                      dtype=dtype,
                      tp_group=tp_group,
                  )
@@ -346,7 +354,7 @@ index fdb0b46..cd4d80f 100644
              ]
          )
  
-@@ -631,18 +648,43 @@ class NeuronQwen3VLTextModel(nn.Module):
+@@ -631,18 +649,75 @@ class NeuronQwen3VLTextModel(nn.Module):
                  rank=torch.zeros_like(rank),
              )
  
@@ -383,19 +391,51 @@ index fdb0b46..cd4d80f 100644
 +        return hidden_states, residual
 +
 +
-+def stage_layer_ranges(num_layers: int, num_stages: int) -> list[tuple[int, int]]:
-+    """Each pipeline stage's ``[start, end)`` blocks: as even as possible, the larger stages
-+    first, so stage 0 (which also embeds and runs the vision tower) is never the short one: 50
-+    over 8 is 7, 7, 6, 6, 6, 6, 6, 6."""
++# How long a pipeline stage waits on its neighbour: a cold first request compiles inside it.
++STAGE_HANDOFF_TIMEOUT = datetime.timedelta(hours=6)
++
++def _long_timeout_gloo_group(my_ranks: list[int]):
++    """A Gloo group over ``my_ranks`` (this rank's pipeline) with ``STAGE_HANDOFF_TIMEOUT``: the
++    groups SGLang builds time out after 30 min, inside a cold stage's compile. ``new_group`` is
++    collective over the world, so every rank creates every pipeline's group, in one order."""
++    from sglang_neuron.diffusion.distributed.groups import get_world_group
++
++    every = [None] * dist.get_world_size()
++    dist.all_gather_object(every, list(my_ranks), group=get_world_group().cpu_group)
++    groups = sorted({tuple(ranks) for ranks in every}, key=lambda ranks: ranks[0])
++    mine = None
++    for ranks in groups:
++        group = dist.new_group(list(ranks), backend="gloo", timeout=STAGE_HANDOFF_TIMEOUT)
++        if ranks == tuple(my_ranks):
++            mine = group
++    return list(my_ranks), mine
++
++
++# Stage 0 also holds the vocab-sharded embedding (~0.19 GB a rank) and the FP32 vision tower
++# (~0.23 GB): about three text blocks (~0.12 GB each at TP8), and it runs the vision tower.
++STAGE0_EXTRA_BLOCKS = 3
++
++
++def stage_layer_ranges(
++    num_layers: int, num_stages: int, first_extra: int = STAGE0_EXTRA_BLOCKS, first_min: int = 1
++) -> list[tuple[int, int]]:
++    """Each pipeline stage's ``[start, end)`` blocks, balancing memory: stage 0 counts
++    ``first_extra`` blocks more than it holds (its embedding and vision tower) and holds at least
++    ``first_min``; the rest are as even as possible, larger first. 50 over 8: 4, 7, 7, 7, 7, 6, 6, 6."""
 +    if not 0 < num_stages <= num_layers:
 +        raise ValueError(f"cannot split {num_layers} blocks into {num_stages} stages")
-+    sizes = [num_layers // num_stages + (index < num_layers % num_stages) for index in range(num_stages)]
++    if num_stages == 1:
++        return [(0, num_layers)]
++    per_stage = -(-(num_layers + first_extra) // num_stages)
++    first = min(max(first_min, per_stage - first_extra), num_layers - (num_stages - 1))
++    rest = num_layers - first
++    sizes = [first] + [rest // (num_stages - 1) + (i < rest % (num_stages - 1)) for i in range(num_stages - 1)]
 +    starts = [sum(sizes[:index]) for index in range(num_stages + 1)]
 +    return list(zip(starts, starts[1:]))
  
  
  class NeuronQwen3VLTextEncoder(nn.Module):
-@@ -661,13 +703,25 @@ class NeuronQwen3VLTextEncoder(nn.Module):
+@@ -661,15 +736,35 @@ class NeuronQwen3VLTextEncoder(nn.Module):
      get_rope_index = Qwen3VLModel.get_rope_index
      get_vision_position_ids = Qwen3VLModel.get_vision_position_ids
  
@@ -418,11 +458,21 @@ index fdb0b46..cd4d80f 100644
 +        self._stage_group = stage_group if stage_group is not None and stage_group.world_size > 1 else None
 +        num_stages = 1 if self._stage_group is None else self._stage_group.world_size
 +        self._stage = 0 if self._stage_group is None else self._stage_group.rank_in_group
-+        self._layer_range = stage_layer_ranges(self.num_conditioning_layers, num_stages)[self._stage]
++        self._stage_ranks, self._stage_gloo = None, None
++        if self._stage_group is not None:
++            self._stage_ranks, self._stage_gloo = _long_timeout_gloo_group(self._stage_group.ranks)
  
          self.config = Qwen3VLConfig.from_pretrained(model_path, subfolder="text_encoder")
++        # Stage 0 applies the deepstack injections, after its first blocks.
++        self._layer_range = stage_layer_ranges(
++            self.num_conditioning_layers,
++            num_stages,
++            first_min=len(self.config.vision_config.deepstack_visual_indexes) + 1,
++        )[self._stage]
          tc = self.config.text_config
-@@ -679,11 +733,24 @@ class NeuronQwen3VLTextEncoder(nn.Module):
+         if tc.num_hidden_layers <= self.num_conditioning_layers:
+             raise ValueError(
+@@ -679,11 +774,24 @@ class NeuronQwen3VLTextEncoder(nn.Module):
                  "truncated to exactly that depth is post-norm."
              )
          # FP32 vision tower; its rows round to BF16 once, where the text blocks take them.
@@ -451,7 +501,7 @@ index fdb0b46..cd4d80f 100644
          )
  
      def load_weights(self, model_path: str):
-@@ -708,20 +775,38 @@ class NeuronQwen3VLTextEncoder(nn.Module):
+@@ -708,22 +816,44 @@ class NeuronQwen3VLTextEncoder(nn.Module):
      def _encode_keyframes(self, pixel_values, image_grid_thw, image_positions, device):
          """Run the vision tower once per keyframe; returns their output rows in order and the
          rows' sequence positions, ``image_positions`` (the ``<|image_pad|>`` rows)."""
@@ -496,8 +546,14 @@ index fdb0b46..cd4d80f 100644
 +        for pixels, grid in blocks:
              inputs = vision_inputs(pixels.float(), grid[None], self.config.vision_config)
              outputs.append(fn(*(x.to(device) for x in inputs)))
++        if sum(int(grid.prod()) for _, grid in blocks) > 16384:
++            # A large vision input's activations stay reserved by the caching allocator; return
++            # them before the text blocks' graph loads (its DMA rings need the HBM).
++            torch.neuron.empty_cache()
          # Joined on the host, where this encoder builds its graphs' inputs.
-@@ -731,7 +816,7 @@ class NeuronQwen3VLTextEncoder(nn.Module):
+         encoder_embeds = (
+             outputs[0]
+@@ -731,7 +861,7 @@ class NeuronQwen3VLTextEncoder(nn.Module):
              else torch.cat([out.cpu() for out in outputs], dim=1).to(device)
          )
          # Cast on the host: a host-to-device copy cannot cast.
@@ -506,7 +562,7 @@ index fdb0b46..cd4d80f 100644
  
      def compile(self, *args, **kwargs):
          """Compile the text and vision graphs, lazily: text-only use never builds the vision one.
-@@ -741,8 +826,11 @@ class NeuronQwen3VLTextEncoder(nn.Module):
+@@ -741,8 +871,11 @@ class NeuronQwen3VLTextEncoder(nn.Module):
          kwargs.setdefault("dynamic", False)
          # Bound methods, not the modules: a compiled module assigned here would register as a
          # submodule and duplicate its weights in state_dict.
@@ -520,7 +576,7 @@ index fdb0b46..cd4d80f 100644
  
      def forward(
          self,
-@@ -750,6 +838,8 @@ class NeuronQwen3VLTextEncoder(nn.Module):
+@@ -750,6 +883,8 @@ class NeuronQwen3VLTextEncoder(nn.Module):
          attention_mask: torch.Tensor,
          pixel_values: torch.Tensor | None = None,
          image_grid_thw: torch.Tensor | None = None,
@@ -529,7 +585,7 @@ index fdb0b46..cd4d80f 100644
      ) -> _TextEncoderOutput:
          """Encode a ``[1, bucket]`` presentation, right-padded to a multiple of
          ``MINIMAX_H3_TEXT_SEQ_BUCKET``; returns ``[1, T, hidden]`` for its T real tokens.
-@@ -778,32 +868,96 @@ class NeuronQwen3VLTextEncoder(nn.Module):
+@@ -778,32 +913,98 @@ class NeuronQwen3VLTextEncoder(nn.Module):
          if not attention_mask[0, :T].all():
              raise ValueError("input_ids must be right-padded")
          device = next(self.parameters()).device
@@ -604,9 +660,8 @@ index fdb0b46..cd4d80f 100644
 +        receives ``(hidden_states, residual)`` from the one before, and the last broadcasts the
 +        output. Hand-offs are host tensors over the group's Gloo twin, which carries no 16-bit
 +        types: the BF16 bytes travel as int32 pairs."""
-+        group = self._stage_group
-+        cpu_group, ranks = group.cpu_group, group.ranks
-+        stage, last = self._stage, group.world_size - 1
++        cpu_group, ranks = self._stage_gloo, self._stage_ranks
++        stage, last = self._stage, len(ranks) - 1
 +        hidden = self.config.text_config.hidden_size
 +        wire_shape = (input_ids.shape[0], hidden * self._dtype.itemsize // 4)
 +        fn_default = self.language_model.forward if stage == 0 else self.language_model.forward_stage
@@ -618,25 +673,28 @@ index fdb0b46..cd4d80f 100644
 +        def from_wire(buffer):
 +            return buffer.view(self._dtype).to(device)
 +
++        # A cold stage compiles its graphs (and stage 0 the vision tower's) inside the request, which
++        # can outlast Gloo's default 30 min wait downstream: wait explicitly, for longer.
++        timeout = STAGE_HANDOFF_TIMEOUT
 +        if stage == 0:
 +            out = fn(input_ids.to(device), cos, sin, rank, *vision)
 +        else:
 +            received = []
 +            for _ in range(2):
 +                buffer = torch.empty(wire_shape, dtype=torch.int32)
-+                dist.recv(buffer, src=ranks[stage - 1], group=cpu_group)
++                dist.irecv(buffer, src=ranks[stage - 1], group=cpu_group).wait(timeout)
 +                received.append(from_wire(buffer))
 +            out = fn(*received, cos, sin)
 +        if stage < last:
 +            for tensor in out:
-+                dist.send(to_wire(tensor), dst=ranks[stage + 1], group=cpu_group)
++                dist.isend(to_wire(tensor), dst=ranks[stage + 1], group=cpu_group).wait(timeout)
 +            result = torch.empty(wire_shape, dtype=torch.int32)
 +        else:
 +            result = to_wire(out)
-+        dist.broadcast(result, src=ranks[last], group=cpu_group)
++        dist.broadcast(result, src=ranks[last], group=cpu_group, async_op=True).wait(timeout)
 +        return from_wire(result)
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
-index f058909..4a0b717 100644
+index f058909..45726f1 100644
 --- a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
 +++ b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
 @@ -62,6 +62,10 @@ logger = logging.getLogger(__name__)
@@ -650,7 +708,70 @@ index f058909..4a0b717 100644
  
  _FP32_MODULES = frozenset(DiffusersMiniMaxH3Transformer3DModel._keep_in_fp32_modules)
  
-@@ -231,8 +235,9 @@ class MiniMaxH3Attention(nn.Module):
+@@ -90,6 +94,14 @@ class MiniMaxH3Config:
+     tp_sequence_parallel: bool = True
+     # Reuse a schedule's block_modulations across requests (NeuronMiniMaxH3Model.denoise).
+     adaln_cache: bool = True
++    # FP8 W8A8 FFN in the DiT blocks (``quantization/fp8_linear.py``): legacy E4M3, per-row
++    # activation and per-output-channel weight scales, the BF16 weights freed after packing.
++    # ``fp8_rotation`` adds ConvRot's 256-channel regular-Hadamard rotation of each projection's
++    # input (fused into the kernel; the weights are rotated at load). Blocks listed in
++    # ``fp8_skip_blocks`` keep the BF16 FFN.
++    fp8_ffn: bool = False
++    fp8_rotation: bool = False
++    fp8_skip_blocks: tuple = ()
+ 
+     def __post_init__(self):
+         assert 2 * MINIMAX_H3_MODALITY_NUM * self.rope_freq_dim <= self.attention_head_dim
+@@ -119,6 +131,37 @@ class MiniMaxH3SwiGLU(nn.Module):
+         self.down_proj_weight = nn.Parameter(torch.empty(inner_per_rank, dim))
+         set_weight_loader(self.down_proj_weight, row_weight_loader(inner_per_rank, tp_size))
+ 
++    fp8 = False
++
++    @torch.no_grad()
++    def quantize_fp8(self, rotate: bool) -> None:
++        """Pack ``[up | gate]`` and ``down`` for ``fp8_linear`` (on the host, before ``.to``),
++        and free the BF16 weights: the FFN then runs W8A8 (``_forward_fp8``)."""
++        from sglang_neuron.diffusion.quantization.fp8_linear import hadamard_tile, pack_weight
++
++        up, gate, down = (
++            w.detach().cpu().float() for w in (self.up_proj_weight, self.gate_proj_weight, self.down_proj_weight)
++        )
++        self._dim, self._inner = up.shape
++        packed, scales = pack_weight(torch.cat([up, gate], dim=1), rotate=rotate)
++        self.register_buffer("fp8_upgate", packed)
++        self.register_buffer("fp8_upgate_scales", scales)
++        packed, scales = pack_weight(down, rotate=rotate)
++        self.register_buffer("fp8_down", packed)
++        self.register_buffer("fp8_down_scales", scales)
++        self.register_buffer("fp8_hadamard", hadamard_tile() if rotate else None)
++        for name in ("gate_proj_weight", "up_proj_weight", "down_proj_weight"):
++            delattr(self, name)
++        self.fp8 = True
++
++    def _forward_fp8(self, x: torch.Tensor) -> torch.Tensor:
++        from sglang_neuron.diffusion.quantization.fp8_linear import fp8_linear
++
++        both = fp8_linear(x, self.fp8_upgate, self.fp8_upgate_scales, self.fp8_hadamard, 2 * self._inner)
++        up, gate = both[:, : self._inner], both[:, self._inner :]
++        intermediate = F.silu(gate) * up
++        return fp8_linear(intermediate, self.fp8_down, self.fp8_down_scales, self.fp8_hadamard, self._dim)
++
+     def forward(self, x: torch.Tensor, sp_lengths: tuple[int, int] | None = None) -> torch.Tensor:
+         # SP: rows are independent, so the padded gathered rows go through untrimmed.
+         if sp_lengths is not None:
+@@ -126,6 +169,9 @@ class MiniMaxH3SwiGLU(nn.Module):
+         shape = x.shape
+         x = x.reshape(-1, shape[-1])
+         num_rows = x.shape[0]
++        if self.fp8:
++            out = self._forward_fp8(x).reshape(*shape[:-1], -1)
++            return sp_exit(out, self.tp_group, self.tp_size, sp_lengths is not None)
+         # The mlp CTE kernel splits the rows over the LNC cores and fails validation when they do
+         # not divide, which its eligibility check misses (the refiner's and an unsplit
+         # sequence's rows can be odd). Pad, then drop the pad rows.
+@@ -231,8 +277,9 @@ class MiniMaxH3Attention(nn.Module):
              q = _apply_rotary_emb(q, cos, sin)
              k = _apply_rotary_emb(k, cos, sin)
  
@@ -662,8 +783,35 @@ index f058909..4a0b717 100644
              attn = cp_ring_self_attention(
                  q,
                  k,
+@@ -679,6 +726,26 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+             **kwargs,
+         )
+ 
++    def quantize_fp8(self) -> int:
++        """Apply the config's FP8 FFN to the DiT blocks (after the weights are final, e.g. a merged
++        adapter, and before ``.to``). Returns the number of FFNs quantized."""
++        cfg = self.config
++        if not cfg.fp8_ffn:
++            return 0
++        skip = {int(i) for i in cfg.fp8_skip_blocks}
++        count = 0
++        for index, block in enumerate(self.transformer_blocks):
++            if index not in skip:
++                block.ff.quantize_fp8(rotate=cfg.fp8_rotation)
++                count += 1
++        logger.info(
++            "FP8 W8A8 FFN in %d/%d DiT blocks (rotation %s)",
++            count,
++            len(self.transformer_blocks),
++            "ConvRot-256" if cfg.fp8_rotation else "off",
++        )
++        return count
++
+     def load_weights(
+         self,
+         model_name_or_path: str,
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/neuron_minimax_h3.py b/sglang_neuron/diffusion/models/minimax_h3/neuron_minimax_h3.py
-index d36c616..dd5a7e8 100644
+index d36c616..37adaf4 100644
 --- a/sglang_neuron/diffusion/models/minimax_h3/neuron_minimax_h3.py
 +++ b/sglang_neuron/diffusion/models/minimax_h3/neuron_minimax_h3.py
 @@ -56,7 +56,11 @@ from sglang_neuron.diffusion.models.minimax_h3.encoders import (
@@ -703,12 +851,29 @@ index d36c616..dd5a7e8 100644
          )
  
          cfg = DiffusersMiniMaxH3Transformer3DModel.load_config(
+@@ -317,11 +329,16 @@ class NeuronMiniMaxH3Model(nn.Module):
+         model_path = self.model_path
+         self.text_encoder.load_weights(model_path)
+         self.transformer.load_weights(os.path.join(model_path, "transformer"))
++        self._finish_transformer()
+         if self.vae is not None:
+             self.vae.load_weights(os.path.join(model_path, "vae"))
+         if self.audio_vae is not None:
+             self.audio_vae.load_weights(os.path.join(model_path, "audio_vae"))
+ 
++    def _finish_transformer(self) -> None:
++        """After the DiT's checkpoint load, before ``.to``: its FP8 packing, when configured."""
++        self.transformer.quantize_fp8()
++
+     @property
+     def processor(self) -> Qwen3VLProcessor:
+         """The conditioner's processor, for the keyframes' vision inputs."""
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py
 new file mode 100644
-index 0000000..1f04551
+index 0000000..302b2ca
 --- /dev/null
 +++ b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py
-@@ -0,0 +1,498 @@
+@@ -0,0 +1,503 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Pika H3 Flex (``Pika-Labs/Pika-H3-Flex``) t2va and fl2va on Neuron.
 +
@@ -987,13 +1152,14 @@ index 0000000..1f04551
 +        self._transformer_host: dict | None = None
 +        self._transformer_parked = False
 +
-+    def load_weights(self):
-+        super().load_weights()
++    def _finish_transformer(self):
++        """The adapter merge, then the base's FP8 packing (of the merged weights)."""
 +        updated = apply_pika_lora(self.transformer, self.adapter_path)
 +        # The AdaLN tables depend on weights the adapter does not touch, but a reload must not
 +        # reuse tables of another model.
 +        self._adaln_cache = None
 +        logger.info("Pika H3 Flex: merged %s into %d DiT blocks", self.adapter_path, updated)
++        super()._finish_transformer()
 +
 +    def compile_denoise_update(self, *args, **kwargs):
 +        """Compile ``renoise_update``: eager device ops each launch a graph of their own."""
@@ -1031,20 +1197,24 @@ index 0000000..1f04551
 +        keep their identity; ``_unpark_transformer`` puts them back on the device first."""
 +        if self._transformer_parked:
 +            return
-+        if self._transformer_host is None:
-+            self._transformer_host = {
-+                name: param.data.cpu() for name, param in self.transformer.named_parameters()
-+            }
-+        for name, param in self.transformer.named_parameters():
-+            param.data = self._transformer_host[name]
++        with torch.inference_mode(False), torch.no_grad():
++            if self._transformer_host is None:
++                self._transformer_host = {
++                    name: param.data.cpu() for name, param in self.transformer.named_parameters()
++                }
++            for name, param in self.transformer.named_parameters():
++                param.data = self._transformer_host[name]
 +        self._transformer_parked = True
 +        torch.neuron.empty_cache()
 +
 +    def _unpark_transformer(self) -> None:
 +        if not self._transformer_parked:
 +            return
-+        for name, param in self.transformer.named_parameters():
-+            param.data = self._transformer_host[name].to(self.device)
++        # Outside inference mode: a tensor made inside it lacks the ADInplaceOrView dispatch key
++        # the compiled DiT's parameter guards expect, which would recompile the DiT once.
++        with torch.inference_mode(False), torch.no_grad():
++            for name, param in self.transformer.named_parameters():
++                param.data = self._transformer_host[name].to(self.device)
 +        self._transformer_parked = False
 +
 +    def _pika_block_modulations(self, timesteps: list[torch.Tensor]) -> list[tuple[torch.Tensor, ...]]:
@@ -1871,12 +2041,393 @@ index a07383a..f96dad5 100644
      # SGLang's own TP / SP / CFG groups on the Neuron layout; the models use them (distributed.groups).
      diffusion_mesh_rank_order.register(HookRegistry, HookType.AROUND)
      # The Wan2.2 A14B Hub IDs (and local directories of that basename) resolve to the Neuron
+diff --git a/sglang_neuron/diffusion/quantization/fp8_linear.py b/sglang_neuron/diffusion/quantization/fp8_linear.py
+new file mode 100644
+index 0000000..ff7b4a0
+--- /dev/null
++++ b/sglang_neuron/diffusion/quantization/fp8_linear.py
+@@ -0,0 +1,291 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Trainium2 FP8 W8A8 prefill linear with an optional fused ConvRot rotation.
++
++``fp8_linear(x, packed_weight, weight_scale, hadamard)`` computes ``x @ W`` for a BF16 ``[M, K]``
++``x`` and a weight packed by :func:`pack_weight`:
++
++- **Rotation (ConvRot, arXiv:2512.03673)**: with ``hadamard`` given (a ``[128, 2, 256]`` BF16
++  tile of the normalized 256x256 regular Hadamard ``H``), each 256-channel group of every
++  activation row is multiplied by ``H`` on the PE before it is quantized, ``x' = x H``. The
++  weight was rotated the same way at load (``W' = H^T W``, :func:`rotate_weight`), so
++  ``x' W' = x W``; the rotation spreads the outlier channels DiT activations have across their
++  group before the per-row scale is taken. ``H`` is orthogonal and symmetric.
++- **W8A8**: dynamic per-row activation scale (absmax / 240, legacy E4M3), per-output-channel
++  weight scale, native ``double_row`` FP8 matmul (256-deep contraction), FP32 accumulation,
++  BF16 output. Each 128-row activation tile is rotated, quantized and transposed once and reused
++  across every output tile.
++
++Weights are int8 bytes carrying legacy E4M3 (max 240, not E4M3FN's 448), reinterpreted inside
++the kernel: neither NKI nor neuronx-cc takes ``float8_e4m3fn`` operands on trn2. Launch with
++LNC 2 (row groups split over the two cores); ``M`` must be a multiple of ``256 * m_tiles``,
++``K`` of 256, the packed ``N`` of 512. ``out_n`` writes only the first ``out_n`` columns.
++
++Ported from the vLLM-Omni FP8 study (``contrib/minimax-h3/fp8/linear_kernel.py``, validated
++there at 1.30-1.69x over BF16 per projection); the rotation is new.
++"""
++
++from __future__ import annotations
++
++import functools
++
++import torch
++import torch.nn.functional as F
++
++FP8_MAX = 240.0  # Trainium2 legacy E4M3
++ROTATION_GROUP = 256  # 4^4: the regular Hadamard's size; the kernel's contraction step
++
++
++def _kernel():
++    import nki
++    import nki.isa as nisa
++    import nki.language as nl
++
++    @nki.jit
++    def fp8_linear_kernel(
++        x, packed_weight, weight_scale, hadamard, m_tiles: int = 1, rotate: bool = False, out_n: int = 0,
++        sequential_rows: bool = True,
++    ):
++        M, K = x.shape
++        P, K128, N = packed_weight.shape
++        shards = nl.num_programs(axes=0)
++        shard = nl.program_id(axis=0)
++        block_m = 128 * m_tiles
++        assert P == 128 and K128 * 128 == K
++        assert K % 256 == 0 and N % 512 == 0
++        assert M % (block_m * shards) == 0
++        assert weight_scale.shape == (128, N)
++        assert m_tiles in (1, 2, 4)
++        if out_n == 0:
++            out_n = N
++        assert 0 < out_n <= N
++        result = nl.ndarray((M, out_n), dtype=nl.bfloat16, buffer=nl.shared_hbm)
++        groups = K // 256
++
++        if rotate:
++            h_tile = nl.ndarray((128, 2, 256), dtype=nl.bfloat16, buffer=nl.sbuf)
++            nisa.dma_copy(dst=h_tile, src=hadamard)
++
++        for block in nl.sequential_range(M // (block_m * shards)):
++            m0 = (block * shards + shard) * block_m
++            # The rotated, quantized activation, transposed once for every output tile.
++            x_transposed = nl.ndarray((128, K128, block_m), dtype=nl.float8_e4m3, buffer=nl.sbuf)
++            row_scales = nl.ndarray((128, m_tiles), dtype=nl.float32, buffer=nl.sbuf)
++            # ``sequential_rows``: an affine loop may hold every row tile's buffers at once (SBUF).
++            row_range = nl.sequential_range if sequential_rows else nl.affine_range
++            for mt in row_range(m_tiles):
++                rows = nl.ndarray((128, K), dtype=nl.bfloat16, buffer=nl.sbuf)
++                nisa.dma_copy(dst=rows, src=x[m0 + mt * 128 : m0 + (mt + 1) * 128, :])
++                if rotate:
++                    # x' = x H per 256-channel group: transpose the rows (K onto partitions),
++                    # then [128 rows, 256] = sum over the group's two 128-channel tiles of
++                    # x^T tile (stationary) x H rows (moving), FP32 in PSUM.
++                    rows_t = nl.ndarray((128, K128, 128), dtype=nl.bfloat16, buffer=nl.sbuf)
++                    for kt in nl.affine_range(K128):
++                        t_buffer = nl.ndarray((128, 128), dtype=nl.bfloat16, buffer=nl.psum)
++                        nisa.nc_transpose(dst=t_buffer, data=rows[:, kt * 128 : (kt + 1) * 128])
++                        nisa.tensor_copy(dst=rows_t[:, kt, :], src=t_buffer)
++                    # BF16: its rounding (2^-9) is far below FP8's (2^-4).
++                    source = nl.ndarray((128, K), dtype=nl.bfloat16, buffer=nl.sbuf)
++                    for g in nl.affine_range(groups):
++                        rotated = nl.ndarray((128, 256), dtype=nl.float32, buffer=nl.psum)
++                        for half in range(2):
++                            nisa.nc_matmul(
++                                dst=rotated,
++                                stationary=rows_t[:, 2 * g + half, :],
++                                moving=h_tile[:, half, :],
++                                accumulate=(half > 0),
++                            )
++                        nisa.tensor_copy(dst=source[:, g * 256 : (g + 1) * 256], src=rotated)
++                else:
++                    source = rows
++                abs_rows = nl.ndarray((128, K), dtype=nl.bfloat16, buffer=nl.sbuf)
++                maximum = nl.ndarray((128, 1), dtype=nl.float32, buffer=nl.sbuf)
++                nisa.tensor_scalar_reduce(
++                    dst=abs_rows,
++                    data=source,
++                    op0=nl.abs,
++                    operand0=0.0,
++                    reduce_op=nl.maximum,
++                    reduce_res=maximum,
++                )
++                nisa.tensor_scalar(
++                    dst=row_scales[:, mt : mt + 1],
++                    data=maximum,
++                    op0=nl.multiply,
++                    operand0=1.0 / 240.0,
++                    op1=nl.maximum,
++                    operand1=1e-12,
++                )
++                inverse = nl.ndarray((128, 1), dtype=nl.float32, buffer=nl.sbuf)
++                nisa.reciprocal(dst=inverse, data=row_scales[:, mt : mt + 1])
++                quantized = nl.ndarray((128, K), dtype=nl.float8_e4m3, buffer=nl.sbuf)
++                nisa.tensor_scalar(
++                    dst=quantized,
++                    data=source,
++                    op0=nl.multiply,
++                    operand0=inverse,
++                    engine=nisa.vector_engine,
++                )
++                for kt in nl.affine_range(K128):
++                    # Trn2 FP8 transpose writes a byte every two PSUM bytes; a contiguous FP8
++                    # destination fails the hardware verifier.
++                    transpose_buffer = nl.ndarray((128, 256), dtype=nl.float8_e4m3, buffer=nl.psum)
++                    transposed = transpose_buffer[:, 0:256:2]
++                    nisa.nc_transpose(dst=transposed, data=quantized[:, kt * 128 : (kt + 1) * 128])
++                    nisa.tensor_copy(dst=x_transposed[:, kt, mt * 128 : (mt + 1) * 128], src=transposed)
++
++            for nt in nl.sequential_range(N // 512):
++                sums = [nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.psum) for _ in range(m_tiles)]
++                for kt in nl.affine_range(K // 256):
++                    w_bytes = nl.ndarray((128, 2, 512), dtype=nl.int8, buffer=nl.sbuf)
++                    nisa.dma_copy(
++                        dst=w_bytes, src=packed_weight[:, kt * 2 : (kt + 1) * 2, nt * 512 : (nt + 1) * 512]
++                    )
++                    w = w_bytes.view(nl.float8_e4m3)
++                    for mt in range(m_tiles):
++                        nisa.nc_matmul(
++                            dst=sums[mt],
++                            stationary=x_transposed[:, kt * 2 : (kt + 1) * 2, mt * 128 : (mt + 1) * 128],
++                            moving=w,
++                            perf_mode="double_row",
++                            accumulate=(kt > 0),
++                        )
++                scales = nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.sbuf)
++                nisa.dma_copy(dst=scales, src=weight_scale[:, nt * 512 : (nt + 1) * 512])
++                for mt in range(m_tiles):
++                    unscaled = nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.sbuf)
++                    nisa.tensor_scalar(
++                        dst=unscaled, data=sums[mt], op0=nl.multiply, operand0=row_scales[:, mt : mt + 1]
++                    )
++                    output = nl.ndarray((128, 512), dtype=nl.bfloat16, buffer=nl.sbuf)
++                    nisa.tensor_tensor(dst=output, data1=unscaled, data2=scales, op=nl.multiply)
++                    col0 = nt * 512
++                    width = min(512, out_n - col0)
++                    if width > 0:
++                        nisa.dma_copy(
++                            dst=result[m0 + mt * 128 : m0 + (mt + 1) * 128, col0 : col0 + width],
++                            src=output[:, :width],
++                        )
++        return result
++
++    return fp8_linear_kernel
++
++
++@functools.cache
++def fp8_linear_launcher():
++    """The kernel as a traceable NKI HOP at LNC 2, built on first use (importing a runtime at
++    module import would start it before the worker claims its NeuronCore)."""
++    from sglang_neuron.diffusion.neuron_api import wrap_nki_kernel
++
++    return wrap_nki_kernel(_kernel(), supported_lnc=(2,))
++
++
++# --- host side -----------------------------------------------------------------------------------
++
++
++@functools.cache
++def regular_hadamard(size: int = ROTATION_GROUP) -> torch.Tensor:
++    """The normalized regular Hadamard of ``size`` (a power of 4): Kronecker powers of ConvRot's
++    4x4 ``[[1,1,1,-1],[1,1,-1,1],[1,-1,1,1],[-1,1,1,1]] / 2``. Symmetric and orthogonal; float64."""
++    base = torch.tensor(
++        [[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]], dtype=torch.float64
++    ) / 2
++    matrix = torch.ones(1, 1, dtype=torch.float64)
++    while matrix.shape[0] < size:
++        matrix = torch.kron(matrix, base)
++    if matrix.shape[0] != size:
++        raise ValueError(f"the regular Hadamard size must be a power of 4, got {size}")
++    return matrix
++
++
++def hadamard_tile(size: int = ROTATION_GROUP) -> torch.Tensor:
++    """``H`` as the kernel's ``[128, 2, 256]`` BF16 tile: ``tile[p, half] = H[half * 128 + p]``
++    (exact in BF16: every entry is +-1/16)."""
++    matrix = regular_hadamard(size)
++    return matrix.reshape(2, 128, size).permute(1, 0, 2).contiguous().to(torch.bfloat16)
++
++
++def rotate_activation(x: torch.Tensor, size: int = ROTATION_GROUP) -> torch.Tensor:
++    """``x H`` per ``size``-channel group of the last axis (the host reference of the kernel's
++    rotation), in float32."""
++    shape = x.shape
++    grouped = x.float().reshape(*shape[:-1], shape[-1] // size, size)
++    return (grouped @ regular_hadamard(size).float()).reshape(shape)
++
++
++def rotate_weight(weight: torch.Tensor, size: int = ROTATION_GROUP) -> torch.Tensor:
++    """``H^T W`` for a ``[K, N]`` weight, per ``size``-row group, in float32 (``H`` symmetric)."""
++    K, N = weight.shape
++    if K % size:
++        raise ValueError(f"K={K} does not divide into {size}-channel rotation groups")
++    grouped = weight.double().reshape(K // size, size, N)
++    return torch.einsum("ij,gjn->gin", regular_hadamard(size), grouped).reshape(K, N).float()
++
++
++def quantize_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    """Per-row absmax E4M3 (max 240) quantization: ``(values, scale)`` with ``x ~ values * scale``."""
++    x = x.float()
++    if not torch.isfinite(x).all():
++        raise ValueError("FP8 quantization requires finite inputs")
++    scale = (x.abs().amax(dim=-1, keepdim=True) * (1.0 / FP8_MAX)).clamp_min(1e-12)
++    return (x * scale.reciprocal()).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn), scale
++
++
++def pack_weight(weight: torch.Tensor, rotate: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
++    """A ``[K, N]`` weight as the kernel's int8 ``[128, K/128, padded_N]`` E4M3 bytes and
++    ``[128, padded_N]`` float32 per-output-channel scales (``rotate``: of ``H^T W``)."""
++    K, N = weight.shape
++    if K % 256:
++        raise ValueError("K must be divisible by 256")
++    source = rotate_weight(weight) if rotate else weight.float()
++    quantized, scale = quantize_rows(source.T)
++    padded_n = ((N + 511) // 512) * 512
++    byte_rows = F.pad(quantized.view(torch.int8).T, (0, padded_n - N))
++    packed = byte_rows.reshape(K // 128, 128, padded_n).permute(1, 0, 2).contiguous()
++    scales = F.pad(scale.T, (0, padded_n - N), value=1.0).expand(128, -1).contiguous()
++    return packed, scales
++
++
++def unpack_weight(packed: torch.Tensor, scales: torch.Tensor, logical_n: int) -> torch.Tensor:
++    """The dequantized ``[K, logical_n]`` float32 weight a packed one stands for."""
++    K = packed.shape[1] * 128
++    values = packed.permute(1, 0, 2).contiguous().reshape(K, -1).view(torch.float8_e4m3fn)
++    return (values.float() * scales[:1])[:, :logical_n]
++
++
++def reference_linear(x: torch.Tensor, packed: torch.Tensor, scales: torch.Tensor, logical_n: int, rotate: bool) -> torch.Tensor:
++    """The kernel's arithmetic on the host (float32): rotate, quantize rows, multiply by the
++    dequantized packed weight."""
++    # The kernel holds the rotated rows in BF16.
++    source = rotate_activation(x).bfloat16().float() if rotate else x.float()
++    values, scale = quantize_rows(source)
++    return (values.float() * scale) @ unpack_weight(packed, scales, logical_n)
++
++
++def fp8_linear(
++    x: torch.Tensor,
++    packed: torch.Tensor,
++    scales: torch.Tensor,
++    hadamard: torch.Tensor | None,
++    out_n: int,
++    m_tiles: int = 4,
++    sequential_rows: bool | None = None,
++) -> torch.Tensor:
++    """``x @ W`` for ``x`` ``[M, K]`` BF16 on the device (any ``M``: rows are padded to the
++    kernel's ``512 * m_tiles`` / 2-core granularity and cropped), ``[M, out_n]`` BF16."""
++    rows = x.shape[0]
++    granularity = 256 * m_tiles
++    pad = -rows % granularity
++    if pad:
++        x = F.pad(x, (0, 0, 0, pad))
++    rotate = hadamard is not None
++    if hadamard is None:
++        hadamard = scales  # unused; any tensor fills the slot
++    if sequential_rows is None:
++        # The rotation's row buffers do not fit SBUF four tiles at a time.
++        sequential_rows = rotate
++    out = fp8_linear_launcher()(
++        x.contiguous(), packed, scales, hadamard, m_tiles=m_tiles, rotate=rotate, out_n=out_n,
++        sequential_rows=sequential_rows,
++    )
++    return out[:rows] if pad else out
+diff --git a/tests/test_fp8_linear.py b/tests/test_fp8_linear.py
+new file mode 100644
+index 0000000..e60a249
+--- /dev/null
++++ b/tests/test_fp8_linear.py
+@@ -0,0 +1,78 @@
++# SPDX-License-Identifier: Apache-2.0
++"""CPU checks of the FP8 W8A8 + ConvRot host side (no device): the regular Hadamard, the weight
++rotation and packing, and that the rotated product equals the unrotated one before quantization.
++
++``TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest tests/test_fp8_linear.py``
++"""
++
++import torch
++
++from sglang_neuron.diffusion.quantization import fp8_linear as q
++
++
++def test_regular_hadamard():
++    h = q.regular_hadamard(256)
++    torch.testing.assert_close(h @ h.T, torch.eye(256, dtype=torch.float64))
++    torch.testing.assert_close(h, h.T)
++    # Regular: every row sums to the same value (256 ** 0.5 / 256 * 16 = 1).
++    torch.testing.assert_close(h.sum(1), torch.full((256,), float(h.sum(1)[0]), dtype=torch.float64))
++    assert set(h.abs().unique().tolist()) == {1 / 16}
++
++
++def test_hadamard_tile_layout():
++    tile = q.hadamard_tile()
++    h = q.regular_hadamard()
++    assert tile.shape == (128, 2, 256) and tile.dtype == torch.bfloat16
++    for half in range(2):
++        torch.testing.assert_close(tile[:, half].double(), h[half * 128 : (half + 1) * 128])
++
++
++def test_rotation_preserves_the_product():
++    g = torch.Generator().manual_seed(0)
++    x = torch.randn(64, 512, generator=g, dtype=torch.float64)
++    w = torch.randn(512, 96, generator=g, dtype=torch.float64)
++    rotated = q.rotate_activation(x).double() @ q.rotate_weight(w).double()
++    torch.testing.assert_close(rotated, x @ w, rtol=1e-5, atol=1e-4)
++
++
++def test_pack_roundtrip():
++    g = torch.Generator().manual_seed(1)
++    w = torch.randn(768, 700, generator=g)
++    packed, scales = q.pack_weight(w)
++    assert packed.shape == (128, 6, 1024) and packed.dtype == torch.int8
++    assert scales.shape == (128, 1024)
++    back = q.unpack_weight(packed, scales, 700)
++    assert float((back - w).norm() / w.norm()) < 0.04
++
++
++def _outlier_activations(rows, k, generator):
++    # DiT-like: a few channels carry most of the magnitude.
++    x = torch.randn(rows, k, generator=generator)
++    channels = torch.randperm(k, generator=generator)[: k // 64]
++    x[:, channels] *= 40.0
++    return x
++
++
++def _int8_rows(x):
++    scale = (x.abs().amax(-1, keepdim=True) / 127).clamp_min(1e-12)
++    return (x / scale).round().clamp(-127, 127) * scale
++
++
++def test_rotation_helps_int8_not_fp8():
++    """What ConvRot buys: on outlier channels it cuts *INT8*'s per-row error ~3x, but FP8's
++    relative error is magnitude-independent (~3.6%), so rotating does not change it. (trn2's PE
++    has no INT8 matmul; this records why FP8 + rotation is not expected to match ConvRot's INT8.)"""
++    g = torch.Generator().manual_seed(2)
++    x = _outlier_activations(256, 1792, g)
++    w = torch.randn(1792, 512, generator=g) / 1792**0.5
++    exact = x @ w
++    fp8, int8 = {}, {}
++    for rotate in (False, True):
++        packed, scales = q.pack_weight(w, rotate=rotate)
++        fp8[rotate] = float((q.reference_linear(x, packed, scales, 512, rotate) - exact).norm() / exact.norm())
++        xx = q.rotate_activation(x) if rotate else x
++        ww = q.rotate_weight(w) if rotate else w
++        int8[rotate] = float((_int8_rows(xx) @ _int8_rows(ww.T).T - exact).norm() / exact.norm())
++    assert int8[True] < 0.5 * int8[False], int8
++    assert 0.9 < fp8[True] / fp8[False] < 1.15, fp8
++    assert fp8[False] < 0.04
 diff --git a/tests/test_pika_h3_flex.py b/tests/test_pika_h3_flex.py
 new file mode 100644
-index 0000000..8aca9b1
+index 0000000..5637488
 --- /dev/null
 +++ b/tests/test_pika_h3_flex.py
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,239 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""CPU checks of the Pika H3 Flex port (no Neuron device, no checkpoint).
 +
@@ -2101,14 +2652,21 @@ index 0000000..8aca9b1
 +def test_stage_layer_ranges():
 +    from sglang_neuron.diffusion.models.minimax_h3.encoders import stage_layer_ranges
 +
-+    assert stage_layer_ranges(50, 8) == [(0, 7), (7, 14), (14, 20), (20, 26), (26, 32), (32, 38), (38, 44), (44, 50)]
++    assert stage_layer_ranges(50, 8, first_min=4) == [
++        (0, 4), (4, 11), (11, 18), (18, 25), (25, 32), (32, 38), (38, 44), (44, 50)
++    ]
 +    assert stage_layer_ranges(50, 1) == [(0, 50)]
 +    for stages in range(1, 51):
-+        ranges = stage_layer_ranges(50, stages)
++        ranges = stage_layer_ranges(50, stages, first_min=1)
 +        assert ranges[0][0] == 0 and ranges[-1][1] == 50
 +        assert all(a[1] == b[0] for a, b in zip(ranges, ranges[1:]))
 +        sizes = [b - a for a, b in ranges]
-+        assert max(sizes) - min(sizes) <= 1 and sizes == sorted(sizes, reverse=True)
++        assert min(sizes) >= 1
++        rest = sizes[1:]
++        if rest:
++            assert max(rest) - min(rest) <= 1 and rest == sorted(rest, reverse=True)
++            # Stage 0's load (its blocks plus the embedding/vision share) is never the largest by more than one.
++            assert sizes[0] + 3 <= max(rest) + 1 or sizes[0] == 1
 diff --git a/tools/pika_h3_flex_tree.py b/tools/pika_h3_flex_tree.py
 new file mode 100644
 index 0000000..befafba
