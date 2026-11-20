@@ -2,10 +2,13 @@
 # via ring_attention._ring_attend) at several per-rank row counts, on one CP ring, vs an fp32 CPU
 # reference of the same rows over every rank's K/V.
 #
-#   python3 -m torch.distributed.run --nproc-per-node 8 ring_sweep.py 9824 10240 11264 12288 13632
+#   python3 -m torch.distributed.run --nproc-per-node 64 ring_sweep.py 9824 10240 11264 12288 13632
 #
-# Each rank draws its Q/K/V from seed 1000 + rank, so every rank can rebuild the whole ring's K/V
-# for the reference (softmax is order-independent over keys, so the ring order does not matter).
+# At 64 ranks the rings are the production CP groups (TP8 x CP8: the columns of the trn2 8 x 8
+# physical mesh, parallel_state._build_2d_mesh); 8 arbitrary cores such as 0-7 are not a ring the
+# runtime can route ("no_hier must_use_ring"). Each rank draws its Q/K/V from seed 1000 + rank,
+# so a rank can rebuild its whole ring's K/V for the reference (softmax is order-independent over
+# keys, so the ring order does not matter).
 # 7 heads x 128 = the DiT's per-TP-rank shape at TP8. Env: HEADS (7), SCALE_IN (1.0, input std),
 # NUM_PAD (0, zero pad keys ending the sequence on the last rank).
 import os, sys, time
@@ -29,13 +32,21 @@ H, D = int(os.environ.get("HEADS", 7)), 128
 std = float(os.environ.get("SCALE_IN", 1.0))
 num_pad = int(os.environ.get("NUM_PAD", 0))
 scale = D ** -0.5
-groups = (tuple(range(world)),)
+if world == 64:
+    from sglang_neuron.diffusion.distributed.parallel_state import _build_2d_mesh
+
+    groups = tuple(tuple(g) for g in _build_2d_mesh(list(range(64)), 8, 8)[1])
+else:
+    groups = (tuple(range(world)),)
+ring = next(g for g in groups if rank in g)
+ring_size = len(ring)
+REPORT = {groups[0][0], groups[0][-1], groups[-1][-1]}
 
 
 def draw(r, rows):
     g = torch.Generator().manual_seed(1000 + r)
     q, k, v = (torch.randn(1, rows, H, D, generator=g) * std for _ in range(3))
-    if num_pad and r == world - 1:  # pad keys end the sequence: zero K and V
+    if num_pad and r == ring[-1]:  # pad keys end the sequence: zero K and V
         k[:, rows - num_pad :] = 0
         v[:, rows - num_pad :] = 0
     return q.bfloat16(), k.bfloat16(), v.bfloat16()
@@ -44,7 +55,7 @@ def draw(r, rows):
 for rows in [int(a) for a in sys.argv[1:]]:
     q, k, v = draw(rank, rows)
     f = torch.compile(
-        lambda q, k, v: _ring_attend(q, k, v, groups, world, scale, num_pad),
+        lambda q, k, v: _ring_attend(q, k, v, groups, ring_size, scale, num_pad),
         backend="neuron", fullgraph=True, dynamic=False,
     )
     t = time.time()
@@ -55,10 +66,10 @@ for rows in [int(a) for a in sys.argv[1:]]:
     warm_s = time.time() - t
     finite = torch.isfinite(out)
     bad_rows = (~finite).any(dim=2)[0]  # [H, rows]
-    # Reference on a spread of rows (rank 0 and the last rank only: it is ~rows x world x H work).
+    # Reference on a spread of rows (a few ranks only: it is ~rows x ring x H work).
     msg = ""
-    if rank in (0, world - 1):
-        ks, vs = zip(*(draw(r, rows)[1:] for r in range(world)))
+    if rank in REPORT:
+        ks, vs = zip(*(draw(r, rows)[1:] for r in ring))
         K = torch.cat(ks, 1)[0].float().transpose(0, 1)  # [H, S, D]
         V = torch.cat(vs, 1)[0].float().transpose(0, 1)
         if num_pad:
@@ -71,6 +82,8 @@ for rows in [int(a) for a in sys.argv[1:]]:
         err = (got - ref).abs()[ok].max().item() if ok.any() else float("nan")
         msg = f" sampled max_err={err:.4f} sampled_nonfinite={int((~ok).sum())}"
     first_bad = [int(torch.nonzero(bad_rows[h])[0]) if bad_rows[h].any() else -1 for h in range(H)]
-    print(f"RING rank={rank} rows={rows} world={world} heads={H} pad={num_pad} "
+    if rank not in REPORT and not (~finite).any():
+        continue
+    print(f"RING rank={rank} rows={rows} world={world} ring={ring_size} heads={H} pad={num_pad} "
           f"nonfinite={int((~finite).sum())}/{finite.numel()} bad_rows_per_head={bad_rows.sum(1).tolist()} "
           f"first_bad_row_per_head={first_bad}{msg} first={first_s:.0f}s warm={warm_s * 1e3:.1f}ms", flush=True)
