@@ -299,6 +299,14 @@ index 69e6fcf..d328c69 100644
 +PIKA_H3_FLEX_CLASS_NAME = "PikaH3FlexModularPipeline"
 +PIKA_H3_FLEX_PIPELINE_NAME = "PikaH3FlexPipeline"
 +PIKA_H3_FLEX_HF_PATHS = ("Pika-Labs/Pika-H3-Flex",)
+diff --git a/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex.cpython-39.pyc b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex.cpython-39.pyc
+new file mode 100644
+index 0000000..3753285
+Binary files /dev/null and b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex.cpython-39.pyc differ
+diff --git a/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex_ref2va.cpython-39.pyc b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex_ref2va.cpython-39.pyc
+new file mode 100644
+index 0000000..4c6ada1
+Binary files /dev/null and b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex_ref2va.cpython-39.pyc differ
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/encoders.py b/sglang_neuron/diffusion/models/minimax_h3/encoders.py
 index fdb0b46..dd78f62 100644
 --- a/sglang_neuron/diffusion/models/minimax_h3/encoders.py
@@ -885,10 +893,10 @@ index d36c616..5ce7012 100644
  
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py
 new file mode 100644
-index 0000000..42b68b9
+index 0000000..82f2e22
 --- /dev/null
 +++ b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py
-@@ -0,0 +1,631 @@
+@@ -0,0 +1,652 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Pika H3 Flex (``Pika-Labs/Pika-H3-Flex``) t2va and fl2va on Neuron.
 +
@@ -1223,6 +1231,10 @@ index 0000000..42b68b9
 +    # step and again before the next request's encodes (``unload_neffs``): the encodes' NEFFs
 +    # would otherwise keep their spill rings and scratchpad beside the DiT's.
 +    unload_neffs_above_rows: int | None = None
++    # Past this many rows (None: never), the text encoder's weights wait on the host while the DiT
++    # runs, and from then on the VAE's wait there while the text encoder runs (ref2va: see
++    # ``NeuronPikaH3FlexRef2VAModel``). Every NEFF stays loaded; only the weights move.
++    park_text_encoder_above_rows: int | None = None
 +
 +    def __init__(self, model_path: str, *, adapter_path: str | None = None, **kwargs):
 +        super().__init__(model_path, **kwargs)
@@ -1260,6 +1272,9 @@ index 0000000..42b68b9
 +        self._host_copies: dict[str, dict] = {}
 +        # The last request unloaded the encodes' NEFFs for its DiT: unload its DiT's for the next.
 +        self._unload_neffs_pending = False
++        # A request past ``park_text_encoder_above_rows`` ran: its DiT NEFF (and its spill rings)
++        # stays loaded beside the encodes' from then on.
++        self._long_dit_resident = False
 +
 +    def _finish_transformer(self):
 +        """The adapter merge, then the base's FP8 packing (of the merged weights)."""
@@ -1309,7 +1324,7 @@ index 0000000..42b68b9
 +            unload_neffs()
 +
 +    def _park(self, name: str) -> None:
-+        """Point ``name``'s (``transformer`` or ``vae``) parameters at a host copy and free their
++        """Point ``name``'s (``transformer``, ``vae`` or ``text_encoder``) parameters at a host copy and free their
 +        device memory. Parameter objects, shapes and dtypes stay, so the compiled graphs' inputs
 +        keep their identity; ``_unpark`` puts them back first.
 +
@@ -1340,7 +1355,10 @@ index 0000000..42b68b9
 +        self._parked.discard(name)
 +
 +    def _share_key(self, name: str) -> str:
-+        """Which ranks hold the same ``name`` weights: the VAE everywhere, a DiT shard per TP rank."""
++        """Which ranks hold the same ``name`` weights: the VAE everywhere, a DiT shard per TP rank,
++        a text-encoder shard (one pipeline stage's TP shard) per rank."""
++        if name == "text_encoder":
++            return f"text_encoder-r{dist.get_rank()}"
 +        if name == "transformer":
 +            from sglang_neuron.diffusion.distributed.groups import get_tensor_model_parallel_rank
 +
@@ -1410,9 +1428,20 @@ index 0000000..42b68b9
 +            self._unload_neffs_pending = True
 +            if self.is_output_rank:
 +                logger.info("Pika: unloaded the encodes' NEFFs before the DiT (%d rows)", int(token_tags.shape[0]))
++        if (
++            self.park_text_encoder_above_rows is not None
++            and int(token_tags.shape[0]) > self.park_text_encoder_above_rows
++        ):
++            self._park("text_encoder")
++            self._long_dit_resident = True
 +        if int(token_tags.shape[0]) > self.park_vae_above_rows:
 +            self._park("vae")
 +        self._unpark("transformer")
++        if self.is_output_rank and self._parked:
++            logger.info(
++                "Pika: DiT at %d rows, parked %s, device allocated %.2f GB",
++                int(token_tags.shape[0]), sorted(self._parked), torch.neuron.memory_allocated() / 2**30,
++            )
 +        sigmas = [knot / 1000.0 for knot in pika_knots(num_steps)]
 +        self.scheduler.set_timesteps(sigmas=sigmas)
 +        self.audio_scheduler.set_timesteps(sigmas=sigmas)
@@ -1522,10 +1551,10 @@ index 0000000..42b68b9
 +        return video_rows, audio_rows, step_marks
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex_ref2va.py b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex_ref2va.py
 new file mode 100644
-index 0000000..f74c37a
+index 0000000..0a2f388
 --- /dev/null
 +++ b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex_ref2va.py
-@@ -0,0 +1,590 @@
+@@ -0,0 +1,599 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Pika H3 Flex ref2va (multimodal references to video + audio) on Neuron.
 +
@@ -1812,8 +1841,11 @@ index 0000000..f74c37a
 +    tasks = ("ref2va",)
 +    # An image reference's vision tokens make the text encoder's NEFFs big (one keeps a 4.6 GB
 +    # scratchpad): beside them, the DiT of a 5 s target with two 2048-px images and a 5 s video
-+    # (~96k rows) fails to load its spill rings. A 5 s video reference alone (81.6k) fits.
-+    unload_neffs_above_rows = 85_000
++    # (111k rows) failed to load its spill rings, 44 MB short (VAE parked). A 5 s video
++    # reference alone (81.6k) fits. Unloading the encodes' NEFFs fits it but costs every request
++    # a ~30 min DiT reload (``unload_neffs``), so instead the text encoder's weights wait on the
++    # host during the DiT, and the VAE's during the next text encode.
++    park_text_encoder_above_rows = 85_000
 +
 +    def __init__(self, model_path: str, *, adapter_path: str | None = None, **kwargs):
 +        super().__init__(
@@ -1992,8 +2024,14 @@ index 0000000..f74c37a
 +
 +        marks = StageMarks(device_events=self.is_output_rank)
 +        text_start = marks.mark()
++        if self._long_dit_resident:
++            # A long DiT's NEFF stays loaded (~10 GB of spill rings an HBM): only the text
++            # encoder's weights are on the device while it runs.
++            self._park("vae")
++        self._unpark("text_encoder")
 +        prompt_embeds, text_token_tags = self.encode_ref2va_prompt(prompt, references)
 +        vae_encode_start = marks.mark()
++        self._unpark("vae")
 +        condition_latents, audio_condition_latents = self.encode_references(references)
 +        vae_encode_end = marks.mark()
 +

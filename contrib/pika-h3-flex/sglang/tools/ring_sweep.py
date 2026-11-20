@@ -1,0 +1,76 @@
+# ring_sweep.py ROWS [ROWS ...]: the MiniMax-H3 ring-attention kernel (ring_attention_const_max_fwd,
+# via ring_attention._ring_attend) at several per-rank row counts, on one CP ring, vs an fp32 CPU
+# reference of the same rows over every rank's K/V.
+#
+#   python3 -m torch.distributed.run --nproc-per-node 8 ring_sweep.py 9824 10240 11264 12288 13632
+#
+# Each rank draws its Q/K/V from seed 1000 + rank, so every rank can rebuild the whole ring's K/V
+# for the reference (softmax is order-independent over keys, so the ring order does not matter).
+# 7 heads x 128 = the DiT's per-TP-rank shape at TP8. Env: HEADS (7), SCALE_IN (1.0, input std),
+# NUM_PAD (0, zero pad keys ending the sequence on the last rank).
+import os, sys, time
+
+import torch
+
+rank, world, local_rank = (int(os.environ[k]) for k in ("RANK", "WORLD_SIZE", "LOCAL_RANK"))
+os.environ["NEURON_RT_VISIBLE_CORES"] = str(local_rank)
+os.environ.setdefault("NEURON_RT_ROOT_COMM_ID", "127.0.0.1:62182")
+os.environ.setdefault("TORCH_NEURONX_DISABLE_FALLBACK_EXECUTION", "1")
+
+from sglang_neuron.diffusion import neuron_api  # noqa: E402  (vocab-pass opt-out before compiles)
+from sglang_neuron.parallel.neuron_init import init_neuron_ranks, runtime_barrier  # noqa: E402
+
+init_neuron_ranks(rank, world, local_rank, world)
+runtime_barrier()
+from sglang_neuron.diffusion.models.minimax_h3.ring_attention import _ring_attend  # noqa: E402
+
+dev = torch.device("neuron", local_rank)
+H, D = int(os.environ.get("HEADS", 7)), 128
+std = float(os.environ.get("SCALE_IN", 1.0))
+num_pad = int(os.environ.get("NUM_PAD", 0))
+scale = D ** -0.5
+groups = (tuple(range(world)),)
+
+
+def draw(r, rows):
+    g = torch.Generator().manual_seed(1000 + r)
+    q, k, v = (torch.randn(1, rows, H, D, generator=g) * std for _ in range(3))
+    if num_pad and r == world - 1:  # pad keys end the sequence: zero K and V
+        k[:, rows - num_pad :] = 0
+        v[:, rows - num_pad :] = 0
+    return q.bfloat16(), k.bfloat16(), v.bfloat16()
+
+
+for rows in [int(a) for a in sys.argv[1:]]:
+    q, k, v = draw(rank, rows)
+    f = torch.compile(
+        lambda q, k, v: _ring_attend(q, k, v, groups, world, scale, num_pad),
+        backend="neuron", fullgraph=True, dynamic=False,
+    )
+    t = time.time()
+    out = f(q.to(dev), k.to(dev), v.to(dev)).cpu().float()  # d-major [1, H, D, rows]
+    first_s = time.time() - t
+    t = time.time()
+    f(q.to(dev), k.to(dev), v.to(dev)).cpu()
+    warm_s = time.time() - t
+    finite = torch.isfinite(out)
+    bad_rows = (~finite).any(dim=2)[0]  # [H, rows]
+    # Reference on a spread of rows (rank 0 and the last rank only: it is ~rows x world x H work).
+    msg = ""
+    if rank in (0, world - 1):
+        ks, vs = zip(*(draw(r, rows)[1:] for r in range(world)))
+        K = torch.cat(ks, 1)[0].float().transpose(0, 1)  # [H, S, D]
+        V = torch.cat(vs, 1)[0].float().transpose(0, 1)
+        if num_pad:
+            K, V = K[:, : K.shape[1] - num_pad], V[:, : V.shape[1] - num_pad]
+        idx = torch.unique(torch.cat([torch.linspace(0, rows - 1, 48).long(), torch.tensor([rows - 1])]))
+        Q = q[0, idx].float().transpose(0, 1)  # [H, n, D]
+        ref = torch.softmax(Q @ K.transpose(1, 2) * scale, -1) @ V  # [H, n, D]
+        got = out[0][:, :, idx].transpose(1, 2)  # [H, n, D]
+        ok = torch.isfinite(got)
+        err = (got - ref).abs()[ok].max().item() if ok.any() else float("nan")
+        msg = f" sampled max_err={err:.4f} sampled_nonfinite={int((~ok).sum())}"
+    first_bad = [int(torch.nonzero(bad_rows[h])[0]) if bad_rows[h].any() else -1 for h in range(H)]
+    print(f"RING rank={rank} rows={rows} world={world} heads={H} pad={num_pad} "
+          f"nonfinite={int((~finite).sum())}/{finite.numel()} bad_rows_per_head={bad_rows.sum(1).tolist()} "
+          f"first_bad_row_per_head={first_bad}{msg} first={first_s:.0f}s warm={warm_s * 1e3:.1f}ms", flush=True)
