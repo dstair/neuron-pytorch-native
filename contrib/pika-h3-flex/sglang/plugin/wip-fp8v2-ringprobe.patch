@@ -1,12 +1,12 @@
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/__pycache__/minimax_h3_transformer.cpython-39.pyc b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/minimax_h3_transformer.cpython-39.pyc
 new file mode 100644
-index 0000000..34925f0
+index 0000000..3ed49b2
 Binary files /dev/null and b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/minimax_h3_transformer.cpython-39.pyc differ
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex.cpython-39.pyc b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex.cpython-39.pyc
 index 3753285..1ece3be 100644
 Binary files a/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex.cpython-39.pyc and b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex.cpython-39.pyc differ
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
-index 45726f1..92d7c5d 100644
+index 45726f1..eeb48e3 100644
 --- a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
 +++ b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
 @@ -7,6 +7,7 @@ rank's CP slice of the packed sequence, 1/TP of it per rank under ``tp_sequence_
@@ -17,7 +17,7 @@ index 45726f1..92d7c5d 100644
  from dataclasses import dataclass
  
  import torch
-@@ -65,7 +66,12 @@ _RING_MAX_SCORE_NATS = 255.0
+@@ -65,7 +66,15 @@ _RING_MAX_SCORE_NATS = 255.0
  # Longest per-rank sequence the ring kernel is run at. On trn2 TP8 x CP8 it returns non-finite
  # output at a 15 s request's ~13.6k rows a rank (and is exact at 10 s's ~9.8k); the gathered-K/V
  # path is exact at both. Past this the blocks attend over gathered K/V.
@@ -28,10 +28,13 @@ index 45726f1..92d7c5d 100644
 +# max |ring - gathered| over its finite entries, max |gathered|) into its ``ring_probe`` buffer
 +# (running max over the request). Read it with ``ring_probe_report``.
 +_RING_PROBE = os.environ.get("PIKA_RING_PROBE") == "1"
++# PIKA_RING_PROBE_BLOCKS: comma list of DiT block indices to probe (default all); every probed
++# block adds a ring kernel to the DiT graph, and all 47 together do not fit a 15 s NEFF in HBM.
++_RING_PROBE_BLOCKS = {int(b) for b in os.environ.get("PIKA_RING_PROBE_BLOCKS", "").split(",") if b.strip()}
  
  _FP32_MODULES = frozenset(DiffusersMiniMaxH3Transformer3DModel._keep_in_fp32_modules)
  
-@@ -135,15 +141,16 @@ class MiniMaxH3SwiGLU(nn.Module):
+@@ -135,15 +144,16 @@ class MiniMaxH3SwiGLU(nn.Module):
  
      @torch.no_grad()
      def quantize_fp8(self, rotate: bool) -> None:
@@ -52,7 +55,7 @@ index 45726f1..92d7c5d 100644
          self.register_buffer("fp8_upgate", packed)
          self.register_buffer("fp8_upgate_scales", scales)
          packed, scales = pack_weight(down, rotate=rotate)
-@@ -155,12 +162,12 @@ class MiniMaxH3SwiGLU(nn.Module):
+@@ -155,12 +165,12 @@ class MiniMaxH3SwiGLU(nn.Module):
          self.fp8 = True
  
      def _forward_fp8(self, x: torch.Tensor) -> torch.Tensor:
@@ -70,10 +73,11 @@ index 45726f1..92d7c5d 100644
  
      def forward(self, x: torch.Tensor, sp_lengths: tuple[int, int] | None = None) -> torch.Tensor:
          # SP: rows are independent, so the padded gathered rows go through untrimmed.
-@@ -242,12 +249,30 @@ class MiniMaxH3Attention(nn.Module):
+@@ -242,12 +252,31 @@ class MiniMaxH3Attention(nn.Module):
  
          self.scale = 1.0 / (head_dim**0.5)
          self.ring_bound_holds = True
++        self.ring_probe_on = False
 +        if _RING_PROBE:
 +            self.register_buffer("ring_probe", torch.zeros(3), persistent=False)
  
@@ -101,7 +105,7 @@ index 45726f1..92d7c5d 100644
      def forward(
          self,
          hidden_states: torch.Tensor,
-@@ -279,28 +304,18 @@ class MiniMaxH3Attention(nn.Module):
+@@ -279,28 +308,18 @@ class MiniMaxH3Attention(nn.Module):
  
          # Both paths return d-major [B, N, D, S], the layout o_proj takes. The row count is static
          # per graph, so this picks one path per compiled shape.
@@ -117,7 +121,7 @@ index 45726f1..92d7c5d 100644
 -                kv_valid,
 -                num_pad,
 -            )
-+        probe = _RING_PROBE and self.ring_bound_holds and self.cp_size > 1
++        probe = self.ring_probe_on and self.ring_bound_holds and self.cp_size > 1
 +        if self.ring_bound_holds and k.shape[1] <= _RING_MAX_LOCAL_ROWS and not probe:
 +            attn = self._ring(q, k, v, kv_valid, num_pad)
          else:
@@ -141,7 +145,17 @@ index 45726f1..92d7c5d 100644
  
          out = o_proj(attn, self.o_proj_weight, self.o_proj_bias)
          if sp_lengths is not None:
-@@ -795,3 +810,16 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -563,6 +582,9 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+         self.transformer_blocks = nn.ModuleList(
+             [MiniMaxH3Block(cfg) for _ in range(cfg.num_layers)]
+         )
++        if _RING_PROBE:
++            for index, block in enumerate(self.transformer_blocks):
++                block.attn.ring_probe_on = not _RING_PROBE_BLOCKS or index in _RING_PROBE_BLOCKS
+ 
+         self.norm_out = MiniMaxH3AdaLayerNormOut(
+             hidden_size=dim, time_embed_dim=cfg.time_embed_dim, eps=cfg.final_norm_eps
+@@ -795,3 +817,16 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          exact = [i for i, b in enumerate(self.transformer_blocks) if not b.attn.ring_bound_holds]
          if self.cp_size > 1 and exact:
              logger.info("Blocks %s attend over gathered K/V: the ring bound does not hold.", exact)

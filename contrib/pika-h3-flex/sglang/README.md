@@ -196,25 +196,60 @@ are rotated at load (`W' = H^T W`). On in the DiT's 50 FFNs with
 `--pipeline-config '{"transformer_overrides": {"fp8_ffn": true, "fp8_rotation": true}}'`
 (`fp8_skip_blocks` keeps chosen blocks BF16); packed after the Pika adapter merge.
 
-Kernel, one core, real block-25 weights, a 5 s request's per-rank shape (4736 rows), fenced
-medians (`fp8_bench.py`, `results/fp8_kernel_bench_5s_shapes.json`):
+**Speed, measured on the device** (`neuron-explorer` captures of single-core NEFFs,
+`tools/prof_fp8.py` and `tools/prof_ffn.py`, summaries in `results/prof_*_summary.json`). One
+TP8 rank's DiT FFN at a 5 s request's 4736 rows, each variant compiled as one graph, the way it
+runs inside the DiT:
 
-| | BF16 | FP8 | FP8 + rotation |
+| | device time | Tensor engine active | wall (host-fenced) |
 |---|---|---|---|
-| up+gate [5376→3584] | 1.55 ms | 1.50 ms | 1.80 ms |
-| down [1792→5376] | 0.78 ms | 0.80 ms | 0.93 ms |
-| whole FFN (BF16: fused nkilib MLP) | 2.47 ms | 2.41 ms | 2.84 ms |
-| error vs FP32, whole FFN | 0.29% | 6.2% | 6.1% |
-| kernel vs its host reference | | 0.17% | 0.17% |
+| BF16, fused nkilib MLP (the DiT's default) | 2.222 ms | 95% | 2.49 ms |
+| FP8 v1: pad, up+gate kernel, silu·mul, down kernel, crop | 2.067 ms | 63% | 2.31 ms |
+| **FP8 v2** (`fp8_linear_v2`, below) | **1.208 ms (1.84x)** | 92% | **1.46 ms** |
+
+The up+gate projection alone was already 1.4x BF16 on the device (0.985 vs 1.379 ms, 185 vs 132
+TFLOPS-equivalent): in steady state the FP8 `double_row` matmul issues every 216 ns, BF16's
+cadence, with twice the contraction each. **The earlier "FP8 = BF16 speed" reading was a
+measurement artifact**: eager host timings, in which the FP8 path is several NEFF launches and
+the BF16 one is one. In the FFN graph, v1 lost most of the gain to the wrapper: the row pad
+(320 us, overlapped), the separate silu·mul (155 us), the output crop (157 us), and per-block PE
+stalls while the next block was quantized.
+
+`fp8_linear_v2` (same numerics as v1 for a plain projection: bit-identical at 4736 and 13632 rows,
+`tools/fp8_v2_check.py`):
+- **Any row count**: each LNC core takes a static run of 128-row tiles (core 0 the odd one), in
+  blocks of 4 with a short last block and a partial last tile. No pad, no crop.
+- **Two activation slots**: block b+1 is quantized (DMA, Vector) while block b's matmuls run, and
+  transposed right after them. `affine_range` over the blocks alone changed nothing (WAR on the
+  single activation buffer).
+- **Fused SwiGLU** (`swiglu=True`, weights from `pack_swiglu_weight`: each 512-column stripe is
+  [up 256 | gate 256]): the up+gate kernel writes `silu(gate) * up`, in FP32 before one BF16
+  rounding, so its output is half as wide and there is no elementwise pass.
+- **One-op rescale** (`scalar_tensor_tensor`: PSUM x row scale x column scale).
+- **Transposes**: 8 per PSUM bank, evicted in one copy on the Scalar engine (1064 Vector copies
+  were 295 us of a busy Vector). **Weight loads on hardware DGE** (GpSimd's software descriptors
+  were 88% of GpSimd; now 30%).
+Left: ~155 us of PE idle (each kernel's first block, which nothing can overlap) and 12-25% of the
+time throttled to half rate by the power limit.
 
 End to end, Pika t2va 5 s, 6 steps, **4 seeds**, each vs the BF16 output of the same seed
-(`results/fp8_ffn_quality_vs_bf16_4seeds.jsonl`, `results/fp8_grid.jpg`):
+(`results/fp8_ffn_quality_vs_bf16_4seeds.jsonl`, `results/fp8v2_quality_vs_bf16_and_v1_4seeds.jsonl`,
+`results/fp8v2_grid.jpg`: rows BF16, FP8 v1, FP8 v2):
 
-| | denoise (warm) | device memory / core | video PSNR | SSIM | audio envelope corr |
-|---|---|---|---|---|---|
-| BF16 | 5.33 s | 12.18 GB | — | — | — |
-| FP8 FFN | 5.28 s | 11.10 GB | 19.3 dB | 0.791 | 0.71 |
-| FP8 FFN + rotation | 5.40 s | 11.10 GB | 19.8 dB | 0.793 | 0.78 |
+| | DiT step (warm) | denoise (warm) | device memory / core | video PSNR | SSIM | audio envelope corr |
+|---|---|---|---|---|---|---|
+| BF16 | 0.857 s | 5.33 s | 12.18 GB | — | — | — |
+| FP8 FFN v1 | 0.850 s | 5.28 s | 11.10 GB | 19.3 dB | 0.791 | 0.71 |
+| FP8 FFN v1 + rotation | — | 5.40 s | 11.10 GB | 19.8 dB | 0.793 | 0.78 |
+| **FP8 FFN v2** | **0.803 s (-6.3%)** | **5.09-5.10 s** | **10.74 GB** | 19.6 dB | 0.793 | 0.79 |
+
+At 5 s the FFN is ~13% of a DiT step (attention dominates), so the 1.84x FFN is worth ~6% of the
+denoise; less at 15 s, where attention grows quadratically. In that run the VAE decode and the
+MP4 mux were ~0.25 s slower than in the BF16 run (VAE untouched by FP8; another plugin tree and
+cache copy), so the end-to-end wall time was not lower; the step times are the comparison.
+v2 and v1 differ in the SwiGLU's rounding only, and differ from each other (19.7-21.3 dB) about
+as much as either differs from BF16: H3's 6-step sampling amplifies any rounding into a
+different sample.
 
 Every output is clean: the same scene and composition, with details differing as a different
 sample would (H3's sampling is chaotic: Pika's own 3-step output scores 17.7 dB against its
@@ -224,18 +259,10 @@ INT8) against BF16 on 50-step H3.
 **Rotation does little for FP8.** It is what makes INT8 work (per-row INT8 error 3.6% → 1.1% on
 outlier channels), but FP8's error is relative to each value (~3.6% for E4M3's 3-bit mantissa,
 whatever the magnitude), so spreading outliers does not change it
-(`tests/test_fp8_linear.py::test_rotation_helps_int8_not_fp8`). Measured: +0.5 dB mean PSNR over
-4 seeds (better on 3, worse on 1), for 2% more denoise time. trn2's PE has no INT8 matmul
-(`nki.isa` accepts FP8/BF16/FP16/TF32/FP32), so ConvRot's INT8 path is not available.
-
-**What FP8 buys here is memory (~1.1 GB a core), not speed.** The kernel runs at ~140
-TFLOPS-equivalent per LNC2 core pair, about the BF16 matmul's own rate here (135 TFLOPS): at 13.6k
-rows (15 s) up+gate is 3.73 ms FP8 vs 3.88 ms BF16, the whole FFN 5.88 vs 5.95 ms
-(`results/fp8_kernel_bench_*`). The vLLM-Omni study's "1.69x" was against a slower BF16 path
-(81 TFLOPS); its FP8 kernel hit the same ~140. Tried and measured without effect: one DMA per
-weight stripe, affine row loops, and reusing each activation tile (the stationary operand) across
-3 weight stripes (correct, 3-8% slower). The remaining suspect is the PE's `double_row`
-throughput in this layout, which needs a device profile (`neuron-profile`) to settle.
+(`tests/test_fp8_linear.py::test_rotation_helps_int8_not_fp8`). Measured with v1: +0.5 dB mean
+PSNR over 4 seeds (better on 3, worse on 1), for 2% more denoise time. trn2's PE has no INT8
+matmul (`nki.isa` accepts FP8/BF16/FP16/TF32/FP32), so ConvRot's INT8 path is not available.
+v2 keeps the rotation option (`fp8_rotation`), not measured end to end.
 
 ## Known gaps / next steps
 

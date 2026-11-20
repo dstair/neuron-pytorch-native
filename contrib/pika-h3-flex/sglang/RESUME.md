@@ -37,7 +37,7 @@ Read `sglang/README.md` first (results, design, how to run). This file is the li
 ## Working (committed, measured)
 t2va 5 s 7.6 s; fl2va 8.3/9.3 s; 10 s 20.8 s; 15 s 45 s (49-50 s measured with VAE parking before its
 threshold was raised to 110k rows; re-measure queued, see below); ref2va 5 s + 5 s video ref 49 s;
-FP8 FFN (+ConvRot) works, memory -1.1 GB/core, speed neutral, 4-seed quality in README.
+FP8 FFN v1 (+ConvRot): memory -1.1 GB/core, step -0.8%. **FP8 FFN v2 (fp8_linear_v2, WIP patch): FFN 1.84x BF16 on device, DiT step -6.3% (0.803 vs 0.857 s), -1.44 GB/core, 4-seed quality = v1** (README FP8 section).
 
 ## Done this session (2026-11-20 16:54–18:05 UTC)
 - **`r2vimg9` (ref2va, 2 images + video, NEFF unload `5624d5e`): works, too slow.** 111,057 rows
