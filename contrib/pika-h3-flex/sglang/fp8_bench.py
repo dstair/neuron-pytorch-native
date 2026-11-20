@@ -96,14 +96,14 @@ def main():
         wd = weight.to(device)
         bf16_out, bf16_ms = timed(lambda: inp_dev @ wd)
         entry = {"bf16_ms": bf16_ms, "bf16_vs_fp32": rel(bf16_out.cpu()[sample], exact[sample])}
-        for rotate, sequential in ((False, True), (False, False), (True, True)):
+        for rotate, sequential, reuse in ((False, True, False), (False, False, True), (True, True, False), (True, True, True)):
             packed, scales = q.pack_weight(weight, rotate=rotate)
             hd = q.hadamard_tile().to(device) if rotate else None
             pd, sd = packed.to(device), scales.to(device)
-            out, ms = timed(lambda: q.fp8_linear(inp_dev, pd, sd, hd, weight.shape[1], sequential_rows=sequential))
+            out, ms = timed(lambda: q.fp8_linear(inp_dev, pd, sd, hd, weight.shape[1], sequential_rows=sequential, reuse_stationary=reuse))
             out = out.cpu()
             ref = q.reference_linear(inp[sample], packed, scales, weight.shape[1], rotate)
-            tag = ("rot" if rotate else "plain") + ("" if sequential else "_affine")
+            tag = ("rot" if rotate else "plain") + ("" if sequential else "_affine") + ("_reuse" if reuse else "")
             entry[f"fp8_{tag}_ms"] = ms
             entry[f"fp8_{tag}_vs_reference"] = rel(out[sample], ref)
             entry[f"fp8_{tag}_vs_fp32"] = rel(out[sample], exact[sample])
@@ -116,18 +116,20 @@ def main():
     gd, ud, dd = gate.to(device), up.to(device), down.to(device)
     out, ms = timed(lambda: nf_mlp(xd, gd, ud, dd))
     ffn = {"bf16_fused_ms": ms, "bf16_fused_vs_fp32": rel(out.cpu()[sample], exact_ffn[sample])}
-    for rotate, sequential in ((False, True), (False, False), (True, True)):
+    for rotate, sequential, reuse in ((False, True, False), (False, False, True), (True, True, True)):
         pu, su = q.pack_weight(torch.cat([up, gate], 1), rotate=rotate)
         pdn, sdn = q.pack_weight(down, rotate=rotate)
         hd = q.hadamard_tile().to(device) if rotate else None
         pu, su, pdn, sdn = (t.to(device) for t in (pu, su, pdn, sdn))
 
         def composed():
-            both = q.fp8_linear(xd, pu, su, hd, 2 * inner, sequential_rows=sequential)
-            return q.fp8_linear(F.silu(both[:, inner:]) * both[:, :inner], pdn, sdn, hd, 5376, sequential_rows=sequential)
+            both = q.fp8_linear(xd, pu, su, hd, 2 * inner, sequential_rows=sequential, reuse_stationary=reuse)
+            return q.fp8_linear(
+                F.silu(both[:, inner:]) * both[:, :inner], pdn, sdn, hd, 5376, sequential_rows=sequential, reuse_stationary=reuse
+            )
 
         out, ms = timed(composed)
-        tag = ("rot" if rotate else "plain") + ("" if sequential else "_affine")
+        tag = ("rot" if rotate else "plain") + ("" if sequential else "_affine") + ("_reuse" if reuse else "")
         ffn[f"fp8_{tag}_ms"] = ms
         ffn[f"fp8_{tag}_vs_fp32"] = rel(out.cpu()[sample], exact_ffn[sample])
     results["ffn"] = ffn

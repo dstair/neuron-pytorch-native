@@ -1,5 +1,5 @@
 diff --git a/sglang_neuron/diffusion/minimax_h3_pipeline.py b/sglang_neuron/diffusion/minimax_h3_pipeline.py
-index f86b063..d4ff932 100644
+index f86b063..d68de10 100644
 --- a/sglang_neuron/diffusion/minimax_h3_pipeline.py
 +++ b/sglang_neuron/diffusion/minimax_h3_pipeline.py
 @@ -70,15 +70,17 @@ class NeuronMiniMaxH3SamplingParams(MiniMaxH3SamplingParams):
@@ -143,7 +143,7 @@ index f86b063..d4ff932 100644
  
          world = dist.get_world_size()
          tp = int(server_args.tp_size or 1)
-@@ -273,18 +356,13 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
+@@ -273,26 +356,26 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
          runtime.initialize_model_groups(
              tensor_parallel_size=tp, context_parallel_size=cp, cfg_parallel_size=1
          )
@@ -164,7 +164,11 @@ index f86b063..d4ff932 100644
              model.load_weights()
          finally:
              torch.set_default_dtype(previous_dtype)
-@@ -292,7 +370,8 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
+         model.to(runtime.neuron_device())
++        # The load's host buffers are freed by now; give the heap back (64 workers share the host).
++        from sglang_neuron.diffusion.models.minimax_h3.pika_h3_flex import trim_host_memory
++
++        trim_host_memory()
          # Lazy: each graph compiles to a NEFF on its first call.
          model.compile(**compile_kwargs())
          logger.info(
@@ -174,7 +178,7 @@ index f86b063..d4ff932 100644
              time.perf_counter() - t0,
              tp,
              cp,
-@@ -308,3 +387,92 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
+@@ -308,3 +391,92 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
          self.add_stage(
              NeuronMiniMaxH3Stage(self.modules["neuron_minimax_h3"]), "neuron_minimax_h3_stage"
          )
@@ -811,7 +815,7 @@ index f058909..45726f1 100644
          self,
          model_name_or_path: str,
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/neuron_minimax_h3.py b/sglang_neuron/diffusion/models/minimax_h3/neuron_minimax_h3.py
-index d36c616..37adaf4 100644
+index d36c616..5ce7012 100644
 --- a/sglang_neuron/diffusion/models/minimax_h3/neuron_minimax_h3.py
 +++ b/sglang_neuron/diffusion/models/minimax_h3/neuron_minimax_h3.py
 @@ -56,7 +56,11 @@ from sglang_neuron.diffusion.models.minimax_h3.encoders import (
@@ -868,12 +872,23 @@ index d36c616..37adaf4 100644
      @property
      def processor(self) -> Qwen3VLProcessor:
          """The conditioner's processor, for the keyframes' vision inputs."""
+@@ -345,6 +362,10 @@ class NeuronMiniMaxH3Model(nn.Module):
+         options["compiler_args"] = VAE_COMPILER_ARGS
+         # Decoder tiles use one fixed spatial shape.
+         kwargs.setdefault("fullgraph", True)
++        # Static per shape: ref2va encodes single-frame images then 17-frame video clips through
++        # the same encoder graph, and a second shape would otherwise turn the graph symbolic,
++        # which the Neuron backend cannot lower.
++        kwargs.setdefault("dynamic", False)
+         # Lazy: a t2va request never builds the keyframe encoder.
+         self.vae.compile(*args, options=options, compile_encoder=True, **kwargs)
+ 
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py
 new file mode 100644
-index 0000000..302b2ca
+index 0000000..cce29d7
 --- /dev/null
 +++ b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py
-@@ -0,0 +1,503 @@
+@@ -0,0 +1,582 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Pika H3 Flex (``Pika-Labs/Pika-H3-Flex``) t2va and fl2va on Neuron.
 +
@@ -901,6 +916,7 @@ index 0000000..302b2ca
 +import os
 +
 +import torch
++import torch.distributed as dist
 +from diffusers.schedulers import MiniMaxH3Scheduler
 +from safetensors import safe_open
 +
@@ -1101,6 +1117,59 @@ index 0000000..302b2ca
 +        return json.load(f)
 +
 +
++def trim_host_memory() -> None:
++    """Return the freed heap to the OS (glibc ``malloc_trim``). The 64 workers share the host's
++    2 TB, and the first request at a long shape spikes ~19 GB a worker while the DiT graph
++    loads; what loading and the encodes freed would otherwise stay mapped."""
++    import ctypes
++
++    try:
++        ctypes.CDLL("libc.so.6").malloc_trim(0)
++    except OSError:
++        pass
++
++
++class SharedHostCopy:
++    """One host copy of a module's parameters per ``share_key``, in ``/dev/shm``, mapped by every
++    rank that holds those weights. The lowest such rank writes it (from its device copy, before
++    anything is freed); the others wait on a world barrier and map the same file. Collective:
++    every rank constructs one at the same point."""
++
++    def __init__(self, name: str, module, share_key: str):
++        from sglang_neuron.diffusion.distributed.groups import get_world_group
++
++        group = get_world_group().cpu_group
++        keys = [None] * dist.get_world_size()
++        dist.all_gather_object(keys, share_key, group=group)
++        writer = keys.index(share_key) == dist.get_rank()
++        params = list(module.named_parameters())
++        layout, offset = [], 0
++        for key, param in params:
++            nbytes = param.numel() * param.element_size()
++            layout.append((key, offset, param.shape, param.dtype, nbytes))
++            offset += -(-nbytes // 64) * 64
++        tag = os.environ.get("PIKA_SHM_TAG", str(os.getppid()))
++        self.path = f"/dev/shm/pika-{tag}-{name}-{share_key}.bin"
++        if writer:
++            with torch.inference_mode(False), torch.no_grad():
++                buffer = torch.from_file(self.path + ".tmp", shared=True, size=offset, dtype=torch.uint8)
++                for (key, start, _, _, nbytes), (_, param) in zip(layout, params):
++                    buffer[start : start + nbytes].copy_(param.data.cpu().contiguous().reshape(-1).view(torch.uint8))
++            del buffer
++            os.replace(self.path + ".tmp", self.path)
++            import atexit
++
++            atexit.register(lambda path=self.path: os.path.exists(path) and os.remove(path))
++        dist.barrier(group=group)
++        with torch.inference_mode(False):
++            storage = torch.from_file(self.path, shared=True, size=offset, dtype=torch.uint8)
++            self.tensors = {
++                key: storage[start : start + nbytes].view(dtype).reshape(shape)
++                for key, start, shape, dtype, nbytes in layout
++            }
++        logger.info("Pika: %s host copy %s (%.2f GB, %s)", name, self.path, offset / 2**30, "written" if writer else "mapped")
++
++
 +class NeuronPikaH3FlexModel(NeuronMiniMaxH3Model):
 +    """Pika H3 Flex t2va and fl2va on Neuron: ``NeuronMiniMaxH3Model`` with the fl2va adapter
 +    merged into the DiT and the six-step re-noising schedule.
@@ -1112,10 +1181,14 @@ index 0000000..302b2ca
 +
 +    # The conditioner as one pipeline stage per CP rank: what lets a 15 s request's DiT load.
 +    text_encoder_stages = True
-+    # Past this many generated latent rows a rank (10 s fits without), the DiT's weights wait on
-+    # the host while the request decodes: a 15 s DiT NEFF keeps ~8 GB of spill rings resident on
-+    # every HBM, which leaves the decodes ~0.2 GB.
-+    park_transformer_above_rows = 80_000
++    # Past this many packed rows (10 s fits without), weights swap through the host around the
++    # denoise: a DiT NEFF this long keeps ~8 GB of spill rings resident on every HBM. The video
++    # VAE (4.5 GB of BF16 decoder + the FP32 encoder a rank) waits on the host while the DiT
++    # runs, and the DiT waits there while the VAE decodes.
++    park_above_rows = 80_000
++    # The VAE also waits on the host past this many (a 15 s t2va request is ~109k and fits
++    # without; ref2va with image and video references is past it).
++    park_vae_above_rows = 110_000
 +
 +    def __init__(self, model_path: str, *, adapter_path: str | None = None, **kwargs):
 +        super().__init__(model_path, **kwargs)
@@ -1148,9 +1221,9 @@ index 0000000..302b2ca
 +        self._renoise_update = renoise_update
 +        # The request's generator, for the per-step noise (set by generate).
 +        self._generator: torch.Generator | None = None
-+        # The DiT's weights on the host while parked (``_park_transformer``).
-+        self._transformer_host: dict | None = None
-+        self._transformer_parked = False
++        # Modules whose weights wait on the host (``_park``), and their host copies.
++        self._parked: set[str] = set()
++        self._host_copies: dict[str, dict] = {}
 +
 +    def _finish_transformer(self):
 +        """The adapter merge, then the base's FP8 packing (of the merged weights)."""
@@ -1191,31 +1264,44 @@ index 0000000..302b2ca
 +        metrics["task"] = f"pika {metrics['task']}"
 +        return video, audio, metrics
 +
-+    def _park_transformer(self) -> None:
-+        """Point the DiT's parameters at host copies (made once, kept) and free their device
-+        memory. The parameter objects, shapes and dtypes stay, so the compiled graph's inputs
-+        keep their identity; ``_unpark_transformer`` puts them back on the device first."""
-+        if self._transformer_parked:
++    def _park(self, name: str) -> None:
++        """Point ``name``'s (``transformer`` or ``vae``) parameters at a host copy and free their
++        device memory. Parameter objects, shapes and dtypes stay, so the compiled graphs' inputs
++        keep their identity; ``_unpark`` puts them back first.
++
++        The host copy is shared between the ranks that hold the same weights (``SharedHostCopy``:
++        the VAE is the same on every rank, a DiT shard on the 8 ranks of its TP rank), so 64
++        ranks keep 1 VAE and 8 DiT copies rather than 64 of each."""
++        module = getattr(self, name)
++        if module is None or name in self._parked:
 +            return
++        copy = self._host_copies.get(name)
++        if copy is None:
++            copy = self._host_copies[name] = SharedHostCopy(name, module, self._share_key(name))
++        # Outside inference mode: a tensor made inside it lacks the ADInplaceOrView dispatch key
++        # the compiled graphs' parameter guards expect, which would recompile them once.
 +        with torch.inference_mode(False), torch.no_grad():
-+            if self._transformer_host is None:
-+                self._transformer_host = {
-+                    name: param.data.cpu() for name, param in self.transformer.named_parameters()
-+                }
-+            for name, param in self.transformer.named_parameters():
-+                param.data = self._transformer_host[name]
-+        self._transformer_parked = True
++            for key, param in module.named_parameters():
++                param.data = copy.tensors[key]
++        self._parked.add(name)
 +        torch.neuron.empty_cache()
 +
-+    def _unpark_transformer(self) -> None:
-+        if not self._transformer_parked:
++    def _unpark(self, name: str) -> None:
++        if name not in self._parked:
 +            return
-+        # Outside inference mode: a tensor made inside it lacks the ADInplaceOrView dispatch key
-+        # the compiled DiT's parameter guards expect, which would recompile the DiT once.
++        module = getattr(self, name)
 +        with torch.inference_mode(False), torch.no_grad():
-+            for name, param in self.transformer.named_parameters():
-+                param.data = self._transformer_host[name].to(self.device)
-+        self._transformer_parked = False
++            for key, param in module.named_parameters():
++                param.data = self._host_copies[name].tensors[key].to(self.device)
++        self._parked.discard(name)
++
++    def _share_key(self, name: str) -> str:
++        """Which ranks hold the same ``name`` weights: the VAE everywhere, a DiT shard per TP rank."""
++        if name == "transformer":
++            from sglang_neuron.diffusion.distributed.groups import get_tensor_model_parallel_rank
++
++            return f"transformer-tp{get_tensor_model_parallel_rank()}"
++        return name
 +
 +    def _pika_block_modulations(self, timesteps: list[torch.Tensor]) -> list[tuple[torch.Tensor, ...]]:
 +        """Every step's ``block_modulations`` for ``timesteps``, cached per schedule (by value: the
@@ -1270,7 +1356,14 @@ index 0000000..302b2ca
 +            num_audio_condition,
 +        ) = layout
 +        num_audio_condition = int(num_audio_condition or 0)
-+        self._unpark_transformer()
++        # The encodes' activations stay reserved by the caching allocator; return them before
++        # the DiT graph loads (a long or reference-heavy request's DiT needs that HBM).
++        torch.neuron.empty_cache()
++        trim_host_memory()
++        long_request = int(token_tags.shape[0]) > self.park_above_rows
++        if int(token_tags.shape[0]) > self.park_vae_above_rows:
++            self._park("vae")
++        self._unpark("transformer")
 +        sigmas = [knot / 1000.0 for knot in pika_knots(num_steps)]
 +        self.scheduler.set_timesteps(sigmas=sigmas)
 +        self.audio_scheduler.set_timesteps(sigmas=sigmas)
@@ -1368,8 +1461,9 @@ index 0000000..302b2ca
 +        # (a 15 s decode does not fit beside them).
 +        del hidden_states, audio_hidden_states, noise_pred, audio_noise_pred, device_noise, dit_inputs
 +        torch.neuron.empty_cache()
-+        if video_rows.shape[0] > self.park_transformer_above_rows:
-+            self._park_transformer()
++        if long_request:
++            self._park("transformer")
++        self._unpark("vae")
 +        if self.is_output_rank:
 +            logger.info(
 +                "Pika denoise done: device allocated/reserved %.2f/%.2f GB",
@@ -1379,10 +1473,10 @@ index 0000000..302b2ca
 +        return video_rows, audio_rows, step_marks
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex_ref2va.py b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex_ref2va.py
 new file mode 100644
-index 0000000..c4dc46d
+index 0000000..c4fd35f
 --- /dev/null
 +++ b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex_ref2va.py
-@@ -0,0 +1,584 @@
+@@ -0,0 +1,585 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Pika H3 Flex ref2va (multimodal references to video + audio) on Neuron.
 +
@@ -1724,17 +1818,18 @@ index 0000000..c4dc46d
 +        )
 +        pixel_mean = torch.tensor(PIXEL_MEAN).view(1, -1, 1, 1, 1)
 +        pixel_std = torch.tensor(PIXEL_STD).view(1, -1, 1, 1, 1)
-+        pixels = torch.from_numpy(np.ascontiguousarray(frames[:num_frames])).permute(3, 0, 1, 2)[None]
-+        pixels = (pixels.float().div(255.0) - pixel_mean) / pixel_std
 +        vae = self.vae
 +        clip = vae.config.clip_length
-+        if pixels.shape[2] % clip:
-+            pad = pixels[:, :, -1:].repeat(1, 1, (-pixels.shape[2]) % clip, 1, 1)
-+            pixels = torch.cat([pixels, pad], dim=2)
++        # Pad by repeating the last frame (upstream ``_encode``), as frame indices.
++        indices = list(range(num_frames)) + [num_frames - 1] * ((-num_frames) % clip)
 +        moments = []
-+        for start in range(0, pixels.shape[2], clip):
-+            # One clip on the device at a time: the whole video would be ~1.5 GB a rank.
-+            moments.append(vae._encode_clip(pixels[:, :, start : start + clip].contiguous().to(self.device)).cpu())
++        for start in range(0, len(indices), clip):
++            # One clip at a time, normalized on the host then copied: the whole float32 video
++            # would be ~1.5 GB a rank on the host and on the device.
++            chunk = np.ascontiguousarray(frames[indices[start : start + clip]])
++            pixels = torch.from_numpy(chunk).permute(3, 0, 1, 2)[None]
++            pixels = (pixels.float().div(255.0) - pixel_mean) / pixel_std
++            moments.append(vae._encode_clip(pixels.to(self.device)).cpu())
 +        moments = torch.cat(moments, dim=2)
 +        if vae.config.token_drop > 0:
 +            moments = moments[:, :, : -vae.config.token_drop]
@@ -2043,10 +2138,10 @@ index a07383a..f96dad5 100644
      # The Wan2.2 A14B Hub IDs (and local directories of that basename) resolve to the Neuron
 diff --git a/sglang_neuron/diffusion/quantization/fp8_linear.py b/sglang_neuron/diffusion/quantization/fp8_linear.py
 new file mode 100644
-index 0000000..ff7b4a0
+index 0000000..0e03037
 --- /dev/null
 +++ b/sglang_neuron/diffusion/quantization/fp8_linear.py
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,352 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Trainium2 FP8 W8A8 prefill linear with an optional fused ConvRot rotation.
 +
@@ -2092,7 +2187,7 @@ index 0000000..ff7b4a0
 +    @nki.jit
 +    def fp8_linear_kernel(
 +        x, packed_weight, weight_scale, hadamard, m_tiles: int = 1, rotate: bool = False, out_n: int = 0,
-+        sequential_rows: bool = True,
++        sequential_rows: bool = True, reuse_stationary: bool = False,
 +    ):
 +        M, K = x.shape
 +        P, K128, N = packed_weight.shape
@@ -2183,38 +2278,98 @@ index 0000000..ff7b4a0
 +                    nisa.nc_transpose(dst=transposed, data=quantized[:, kt * 128 : (kt + 1) * 128])
 +                    nisa.tensor_copy(dst=x_transposed[:, kt, mt * 128 : (mt + 1) * 128], src=transposed)
 +
-+            for nt in nl.sequential_range(N // 512):
-+                sums = [nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.psum) for _ in range(m_tiles)]
-+                for kt in nl.affine_range(K // 256):
-+                    w_bytes = nl.ndarray((128, 2, 512), dtype=nl.int8, buffer=nl.sbuf)
-+                    nisa.dma_copy(
-+                        dst=w_bytes, src=packed_weight[:, kt * 2 : (kt + 1) * 2, nt * 512 : (nt + 1) * 512]
-+                    )
-+                    w = w_bytes.view(nl.float8_e4m3)
-+                    for mt in range(m_tiles):
-+                        nisa.nc_matmul(
-+                            dst=sums[mt],
-+                            stationary=x_transposed[:, kt * 2 : (kt + 1) * 2, mt * 128 : (mt + 1) * 128],
-+                            moving=w,
-+                            perf_mode="double_row",
-+                            accumulate=(kt > 0),
-+                        )
-+                scales = nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.sbuf)
-+                nisa.dma_copy(dst=scales, src=weight_scale[:, nt * 512 : (nt + 1) * 512])
-+                for mt in range(m_tiles):
-+                    unscaled = nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.sbuf)
-+                    nisa.tensor_scalar(
-+                        dst=unscaled, data=sums[mt], op0=nl.multiply, operand0=row_scales[:, mt : mt + 1]
-+                    )
-+                    output = nl.ndarray((128, 512), dtype=nl.bfloat16, buffer=nl.sbuf)
-+                    nisa.tensor_tensor(dst=output, data1=unscaled, data2=scales, op=nl.multiply)
-+                    col0 = nt * 512
-+                    width = min(512, out_n - col0)
-+                    if width > 0:
++            if not reuse_stationary:
++                for nt in nl.sequential_range(N // 512):
++                    sums = [nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.psum) for _ in range(m_tiles)]
++                    for kt in nl.affine_range(K // 256):
++                        w_bytes = nl.ndarray((128, 2, 512), dtype=nl.int8, buffer=nl.sbuf)
 +                        nisa.dma_copy(
-+                            dst=result[m0 + mt * 128 : m0 + (mt + 1) * 128, col0 : col0 + width],
-+                            src=output[:, :width],
++                            dst=w_bytes, src=packed_weight[:, kt * 2 : (kt + 1) * 2, nt * 512 : (nt + 1) * 512]
 +                        )
++                        w = w_bytes.view(nl.float8_e4m3)
++                        for mt in range(m_tiles):
++                            nisa.nc_matmul(
++                                dst=sums[mt],
++                                stationary=x_transposed[:, kt * 2 : (kt + 1) * 2, mt * 128 : (mt + 1) * 128],
++                                moving=w,
++                                perf_mode="double_row",
++                                accumulate=(kt > 0),
++                            )
++                    scales = nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.sbuf)
++                    nisa.dma_copy(dst=scales, src=weight_scale[:, nt * 512 : (nt + 1) * 512])
++                    for mt in range(m_tiles):
++                        unscaled = nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.sbuf)
++                        nisa.tensor_scalar(
++                            dst=unscaled, data=sums[mt], op0=nl.multiply, operand0=row_scales[:, mt : mt + 1]
++                        )
++                        output = nl.ndarray((128, 512), dtype=nl.bfloat16, buffer=nl.sbuf)
++                        nisa.tensor_tensor(dst=output, data1=unscaled, data2=scales, op=nl.multiply)
++                        col0 = nt * 512
++                        width = min(512, out_n - col0)
++                        if width > 0:
++                            nisa.dma_copy(
++                                dst=result[m0 + mt * 128 : m0 + (mt + 1) * 128, col0 : col0 + width],
++                                src=output[:, :width],
++                            )
++            else:
++                # Each activation tile (the stationary operand) feeds GROUP weight stripes in a
++                # row, so the PE loads it once per GROUP matmuls rather than once per matmul:
++                # 2 row tiles x GROUP stripes of PSUM (6 of the 8 banks), the stripes' weights
++                # resident for both row-tile pairs.
++                GROUP = 3
++                assert m_tiles == 4
++                n_tiles = N // 512
++                for g0 in range(0, n_tiles, GROUP):
++                    count = min(GROUP, n_tiles - g0)
++                    w_group = nl.ndarray((128, K128, GROUP * 512), dtype=nl.int8, buffer=nl.sbuf)
++                    s_group = nl.ndarray((128, GROUP * 512), dtype=nl.float32, buffer=nl.sbuf)
++                    for j in range(count):
++                        nisa.dma_copy(dst=w_group[:, :, j * 512 : (j + 1) * 512],
++                            src=packed_weight[:, :, (g0 + j) * 512 : (g0 + j + 1) * 512],
++                        )
++                        nisa.dma_copy(
++                            dst=s_group[:, j * 512 : (j + 1) * 512],
++                            src=weight_scale[:, (g0 + j) * 512 : (g0 + j + 1) * 512],
++                        )
++                    w_fp8 = w_group.view(nl.float8_e4m3)
++                    for mh in range(2):
++                        sums = [
++                            [nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.psum) for _ in range(count)]
++                            for _ in range(2)
++                        ]
++                        for kt in nl.affine_range(K // 256):
++                            for m in range(2):
++                                mt = mh * 2 + m
++                                stationary = x_transposed[:, kt * 2 : (kt + 1) * 2, mt * 128 : (mt + 1) * 128]
++                                for j in range(count):
++                                    nisa.nc_matmul(
++                                        dst=sums[m][j],
++                                        stationary=stationary,
++                                        moving=w_fp8[:, kt * 2 : (kt + 1) * 2, j * 512 : (j + 1) * 512],
++                                        perf_mode="double_row",
++                                        accumulate=(kt > 0),
++                                    )
++                        for m in range(2):
++                            mt = mh * 2 + m
++                            for j in range(count):
++                                unscaled = nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.sbuf)
++                                nisa.tensor_scalar(
++                                    dst=unscaled,
++                                    data=sums[m][j],
++                                    op0=nl.multiply,
++                                    operand0=row_scales[:, mt : mt + 1],
++                                )
++                                output = nl.ndarray((128, 512), dtype=nl.bfloat16, buffer=nl.sbuf)
++                                nisa.tensor_tensor(
++                                    dst=output, data1=unscaled, data2=s_group[:, j * 512 : (j + 1) * 512], op=nl.multiply
++                                )
++                                col0 = (g0 + j) * 512
++                                width = min(512, out_n - col0)
++                                if width > 0:
++                                    nisa.dma_copy(
++                                        dst=result[m0 + mt * 128 : m0 + (mt + 1) * 128, col0 : col0 + width],
++                                        src=output[:, :width],
++                                    )
 +        return result
 +
 +    return fp8_linear_kernel
@@ -2319,6 +2474,7 @@ index 0000000..ff7b4a0
 +    out_n: int,
 +    m_tiles: int = 4,
 +    sequential_rows: bool | None = None,
++    reuse_stationary: bool = False,
 +) -> torch.Tensor:
 +    """``x @ W`` for ``x`` ``[M, K]`` BF16 on the device (any ``M``: rows are padded to the
 +    kernel's ``512 * m_tiles`` / 2-core granularity and cropped), ``[M, out_n]`` BF16."""
@@ -2335,7 +2491,7 @@ index 0000000..ff7b4a0
 +        sequential_rows = rotate
 +    out = fp8_linear_launcher()(
 +        x.contiguous(), packed, scales, hadamard, m_tiles=m_tiles, rotate=rotate, out_n=out_n,
-+        sequential_rows=sequential_rows,
++        sequential_rows=sequential_rows, reuse_stationary=reuse_stationary,
 +    )
 +    return out[:rows] if pad else out
 diff --git a/tests/test_fp8_linear.py b/tests/test_fp8_linear.py

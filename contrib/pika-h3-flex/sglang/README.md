@@ -217,9 +217,14 @@ whatever the magnitude), so spreading outliers does not change it
 4 seeds (better on 3, worse on 1), for 2% more denoise time. trn2's PE has no INT8 matmul
 (`nki.isa` accepts FP8/BF16/FP16/TF32/FP32), so ConvRot's INT8 path is not available.
 
-**What FP8 buys here is memory (~1.1 GB a core), not speed**, at this request size: each core
-gets only ~4.7k rows, where the FP8 kernel's per-tile quantize/transpose work cancels the 2x
-matmul (the vLLM-Omni study measured 1.69x at 37.9k rows).
+**What FP8 buys here is memory (~1.1 GB a core), not speed.** The kernel runs at ~140
+TFLOPS-equivalent per LNC2 core pair, about the BF16 matmul's own rate here (135 TFLOPS): at 13.6k
+rows (15 s) up+gate is 3.73 ms FP8 vs 3.88 ms BF16, the whole FFN 5.88 vs 5.95 ms
+(`results/fp8_kernel_bench_*`). The vLLM-Omni study's "1.69x" was against a slower BF16 path
+(81 TFLOPS); its FP8 kernel hit the same ~140. Tried and measured without effect: one DMA per
+weight stripe, affine row loops, and reusing each activation tile (the stationary operand) across
+3 weight stripes (correct, 3-8% slower). The remaining suspect is the PE's `double_row`
+throughput in this layout, which needs a device profile (`neuron-profile`) to settle.
 
 ## Known gaps / next steps
 

@@ -1,0 +1,62 @@
+{
+ "rows": 13632,
+ "block": 25,
+ "upgate": {
+  "bf16_ms": 3.8807199998700526,
+  "bf16_vs_fp32": 0.0016600251058953817,
+  "fp8_plain_ms": 3.729414500412531,
+  "fp8_plain_vs_reference": 0.0016684303273781977,
+  "fp8_plain_vs_fp32": 0.03626760656473882,
+  "fp8_plain_finite": true,
+  "fp8_plain_affine_ms": 3.726289502083091,
+  "fp8_plain_affine_vs_reference": 0.0016684303273781977,
+  "fp8_plain_affine_vs_fp32": 0.03626760656473882,
+  "fp8_plain_affine_finite": true,
+  "fp8_rot_ms": 4.610203999618534,
+  "fp8_rot_vs_reference": 0.0016576934088791753,
+  "fp8_rot_vs_fp32": 0.03745646406071893,
+  "fp8_rot_finite": true
+ },
+ "down": {
+  "bf16_ms": 1.926126999023836,
+  "bf16_vs_fp32": 0.0016616212297989067,
+  "fp8_plain_ms": 1.8080354966514278,
+  "fp8_plain_vs_reference": 0.0016629807761092267,
+  "fp8_plain_vs_fp32": 0.035813214919560674,
+  "fp8_plain_finite": true,
+  "fp8_plain_affine_ms": 1.8048640013148542,
+  "fp8_plain_affine_vs_reference": 0.0016629807761092267,
+  "fp8_plain_affine_vs_fp32": 0.035813214919560674,
+  "fp8_plain_affine_finite": true,
+  "fp8_rot_ms": 2.2126219992060214,
+  "fp8_rot_vs_reference": 0.0016565185547619636,
+  "fp8_rot_vs_fp32": 0.033724016742650555,
+  "fp8_rot_finite": true
+ },
+ "qkv": {
+  "bf16_ms": 2.913230004196521,
+  "bf16_vs_fp32": 0.0016603420274791533,
+  "fp8_plain_ms": 3.5342220035090577,
+  "fp8_plain_vs_reference": 0.001669908319473448,
+  "fp8_plain_vs_fp32": 0.036220118006150624,
+  "fp8_plain_finite": true,
+  "fp8_plain_affine_ms": 3.5373379978409503,
+  "fp8_plain_affine_vs_reference": 0.001669908319473448,
+  "fp8_plain_affine_vs_fp32": 0.036220118006150624,
+  "fp8_plain_affine_finite": true,
+  "fp8_rot_ms": 4.358354497526307,
+  "fp8_rot_vs_reference": 0.0016607010387736847,
+  "fp8_rot_vs_fp32": 0.037361321699368406,
+  "fp8_rot_finite": true
+ },
+ "ffn": {
+  "bf16_fused_ms": 5.946416000369936,
+  "bf16_fused_vs_fp32": 0.0028428791898951413,
+  "fp8_plain_ms": 5.876837502000853,
+  "fp8_plain_vs_fp32": 0.06090808783505312,
+  "fp8_plain_affine_ms": 5.875260503671598,
+  "fp8_plain_affine_vs_fp32": 0.06090808783505312,
+  "fp8_rot_ms": 7.172707999416161,
+  "fp8_rot_vs_fp32": 0.06077814559056717
+ }
+}

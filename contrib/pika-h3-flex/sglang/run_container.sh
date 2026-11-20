@@ -19,4 +19,5 @@ sudo docker run -d --name "$NAME" --init --ipc=host --cap-add SYS_NICE $DEVICES 
   -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -e TORCH_NEURONX_NEFF_CACHE_DIR=/cache/neff \
   -e TORCH_NEURONX_HLO_CACHE_DIR=/cache/hlo -e NKI_COMPILE_CACHE_URL=/cache/nki \
   -e HF_HUB_OFFLINE=1 -p 127.0.0.1:30000:30000 \
+  -e MALLOC_ARENA_MAX=4 -e MALLOC_TRIM_THRESHOLD_=268435456 \
   "${EXTRA[@]}" "$I" "$@"
