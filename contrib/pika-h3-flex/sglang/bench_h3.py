@@ -29,7 +29,30 @@ def main():
     ap.add_argument("--prompt", default=PROMPT)
     ap.add_argument("--pipeline-config", default=None,
                     help='JSON, e.g. {"transformer_overrides": {"fp8_ffn": true}}')
+    ap.add_argument("--x264-preset", default=None, help="SGLang's x264_preset (default: its 'fast')")
+    ap.add_argument("--paths-only", action="store_true",
+                    help="return_file_paths_only: the client gets the MP4 path, not the frames (as a server)")
+    ap.add_argument("--run-opts", default=None,
+                    help="comma list, one per run: PRESET or PRESET+paths or default (overrides the two above)")
+    ap.add_argument("--time-save", action="store_true",
+                    help="time the client side: scheduler round trip, save_outputs (convert + encode + mux)")
     args = ap.parse_args()
+    timings = {}
+    if args.time_save:
+        from sglang.multimodal_gen.runtime.entrypoints import diffusion_generator as dg
+
+        def timed(fn, key):
+            def wrapper(*a, **k):
+                t = time.perf_counter()
+                try:
+                    return fn(*a, **k)
+                finally:
+                    timings[key] = timings.get(key, 0.0) + time.perf_counter() - t
+            return wrapper
+
+        dg.save_outputs = timed(dg.save_outputs, "save_outputs_s")
+        dg.DiffGenerator._send_to_scheduler_and_wait_for_response = timed(
+            dg.DiffGenerator._send_to_scheduler_and_wait_for_response, "scheduler_round_trip_s")
 
     t0 = time.perf_counter()
     extra = {}
@@ -42,6 +65,12 @@ def main():
     for i, spec in enumerate(args.runs.split(",")):
         dur, steps = spec.split(":")
         seed = seeds[i] if seeds else args.seed
+        preset, paths_only = args.x264_preset, args.paths_only
+        if args.run_opts:
+            opt = args.run_opts.split(",")[i]
+            paths_only = opt.endswith("+paths")
+            preset = opt.removesuffix("+paths")
+            preset = None if preset == "default" else preset
         conditions = []
         if args.task == "fl2va":
             if args.keyframe:
@@ -65,16 +94,22 @@ def main():
                 save_output=True,
                 output_path=args.out,
                 output_file_name=f"{args.tag}run{i}_{args.task}_{dur}s_{steps}st" + (f"_s{seed}" if seeds else ""),
-                return_file_paths_only=False,
+                return_file_paths_only=paths_only,
+                **({"x264_preset": preset} if preset else {}),
             )
         )
         wall = time.perf_counter() - t
-        video = np.stack([np.asarray(f) for f in r.frames])
-        audio = np.asarray(r.audio) if r.audio is not None else None
         m = getattr(r, "metrics", None)
         rec = dict(run=i, seed=seed, duration=dur, steps=int(steps), wall_s=round(wall, 2),
-                   video_shape=list(video.shape), audio_shape=None if audio is None else list(audio.shape),
-                   video_mean=float(video.mean()), video_std=float(video.std()))
+                   x264_preset=preset, paths_only=paths_only)
+        if timings:
+            rec["client"] = {k: round(v, 3) for k, v in timings.items()}
+            timings.clear()
+        if r.frames is not None:
+            video = np.stack([np.asarray(f) for f in r.frames])
+            audio = np.asarray(r.audio) if r.audio is not None else None
+            rec.update(video_shape=list(video.shape), audio_shape=None if audio is None else list(audio.shape),
+                       video_mean=float(video.mean()), video_std=float(video.std()))
         try:
             rec["metrics"] = m if isinstance(m, dict) else (m.to_dict() if hasattr(m, "to_dict") else str(m))
         except Exception as e:  # noqa: BLE001
