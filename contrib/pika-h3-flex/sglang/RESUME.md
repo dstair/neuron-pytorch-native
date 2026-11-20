@@ -1,4 +1,4 @@
-# Resume: Pika-H3-Flex on SGLang-Neuron (state at 2026-11-20 ~18:05 UTC)
+# Resume: Pika-H3-Flex on SGLang-Neuron (state at 2026-11-20 ~18:55 UTC)
 
 Read `sglang/README.md` first (results, design, how to run). This file is the live state.
 
@@ -63,16 +63,49 @@ FP8 FFN (+ConvRot) works, memory -1.1 GB/core, speed neutral, 4-seed quality in 
   path (HBM accumulator, unrolled; `choose_q_group` returns None because of the odd head split,
   ~0.69M vs ~1.29M estimated instructions). No path switch between them.
 
-## In flight (box queue, started 18:00 UTC)
-1. `p15e` (queue17): 15 s re-measure, `--runs 15:6,15:6,15:6`; then `/data/logs/queue17.done`.
-2. `queue18.sh` (after queue17): `ring` container, `ring_sweep.py 9824 10240 11264 12288 13632`
-   on cores 0-7 (log `/data/logs/ring.log`, cache `/data/cache_ring`); `prof` container,
-   `prof_fp8.py {bf16,fp8} 4736` on core 8 into `/data/cache_prof/neff_{bf16,fp8}` (log
-   `/data/logs/prof.log`) for `neuron-profile capture`. `/data/logs/queue18.done`.
-3. `queue19.sh` (after queue18): `r2vimg10`, ref2va images with `2c05e92`, `--runs 5:6,5:6,5:6`,
-   tag `r2v_img10_`. Check `Pika: DiT at ... parked [...]` lines, NRT_RESOURCE, per-request
-   times; output should be bit-identical to r2vimg9 (md5 `970db396…`). If the DiT still fails
-   to load: OOM table, then fp8_ffn or the selective-unload shim.
+## FP8 kernel (priority 1), 18:10–18:55 UTC
+- **The "FP8 = BF16 speed" result was a measurement artifact** (eager host timing: FP8 is several
+  NEFF launches, BF16 one). Device profiles (`neuron-explorer capture` of single-core NEFFs from
+  `tools/prof_fp8.py` / `tools/prof_ffn.py`, summaries in `results/prof_*_summary.json`):
+  up+gate 4736x5376->3584: BF16 1.379 ms vs FP8 v1 **0.985 ms** (185 vs 132 TFLOPS); steady-state
+  FP8 matmul cadence 216 ns = BF16's, each 2x the work. Losses: ~150 us of per-block PE stalls
+  (next block's quantize/transposes), 7.5% padded rows, 25% of time power-throttled at 0.5.
+  `affine_range` over row blocks: no change (985.1 us).
+- Whole FFN, ONE compiled graph each (as in the DiT), device: BF16 fused nkilib MLP **2.222 ms**,
+  FP8 v1 2.067 (pad 320 us overlapped, unfused silu*mul 155 us, output crop 157 us), FP8+rot 2.431.
+- **`fp8_linear_v2`** (scratch plugin `/tmp/sgl-pika`, saved as `plugin/wip-fp8v2-ringprobe.patch`;
+  on the box only in `/data/sgl-exp`): per-core static tile lists (any M, short tail block, partial
+  last tile: no pad/crop), two activation slots (quantize b+1 during matmuls b), one-op rescale
+  (`scalar_tensor_tensor`), fused SwiGLU epilogue (`pack_swiglu_weight`: [up 256 | gate 256]
+  stripes). **Device: whole FFN 1.350 ms = 1.65x BF16** (wall 1.58 vs 2.49 ms). Correct:
+  `tools/fp8_v2_check.py` ALL PASS (bit-identical to v1 at 4736/13632, swiglu rel 0.0017 = quant
+  error, ragged 129/300/1000). Remaining: ~180 us PE stalls = transpose PSUM evictions on Vector
+  (1064 COPYs, 295 us) + GpSimd software-DGE weight loads (88% busy).
+- **v2b** (commit `0dffc60` in scratch): 8 transposes per PSUM bank evicted on Scalar, hwdge weight
+  loads. Check + profile queued (`queue23.sh`, logs `v2bchk.log`, `ffn_fp8v2b.log`,
+  `/data/prof/summ_ffn_fp8v2b.json`).
+- The DiT's FP8 FFN is switched to v2 + fused SwiGLU in scratch (`MiniMaxH3SwiGLU.quantize_fp8` /
+  `_forward_fp8`); **not yet run end to end** (needs a t2va 5 s fp8_ffn run vs the old FP8 output
+  and BF16, then the main patch regenerated).
+
+## Ring NaNs (priority 2)
+- Standalone 64-rank harness `tools/ring_sweep.py` on the production CP rings (mesh columns; cores
+  0-7 are not a routable ring): **exact at 9824 AND 13632 rows/rank** with random data, with block
+  44's real QK-norm gains (bound 95 nats; max_err 0.013), and with 9 pad keys. Every ring block's
+  bound is <= 95.5 (45/48/49 are gathered); the kernel clamps sum >= 1e-37, so underflow gives 0,
+  not NaN. **The kernel alone does not reproduce the failure**: it needs the DiT graph or real
+  activations.
+- In-model probe (scratch `213772f`, env `PIKA_RING_PROBE=1`): every ring block computes ring AND
+  gathered, keeps gathered, records (ring non-finite count, max |ring - gathered|, max |gathered|)
+  in a per-block buffer; logged after denoise as `PIKA_RING_PROBE rank r block b ...`.
+  `queue24.sh` runs it at 15 s (`probe15`, tree `/data/sgl-probe`, cache copy `/data/cache_probe`
+  restamped) after v2b. An old 2026-11-19 `probe15` container (text-encoder offload test,
+  collectives bootstrap failure) is unrelated; its log is `/data/logs/probe15_20261119.log`.
+
+## In flight (box queue, 18:55 UTC)
+`queue23.sh` (v2b check/profile, core 8) -> `queue24.sh` (15 s ring probe, all cores).
+Held: `r2vimg10` (ref2va images, residency schedule `2c05e92`, `queue19.sh` killed before start;
+restart with `setsid nohup /data/bench/queue19.sh` after removing its `while` wait line).
 
 ## Open (priority order)
 3. FP8 kernel speed: ~140 TFLOPS ceiling ≈ BF16; needs a `neuron-profile` capture of the kernel NEFF

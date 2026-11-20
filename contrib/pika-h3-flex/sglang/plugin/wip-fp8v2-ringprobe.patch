@@ -1,0 +1,501 @@
+diff --git a/sglang_neuron/diffusion/models/minimax_h3/__pycache__/minimax_h3_transformer.cpython-39.pyc b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/minimax_h3_transformer.cpython-39.pyc
+new file mode 100644
+index 0000000..34925f0
+Binary files /dev/null and b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/minimax_h3_transformer.cpython-39.pyc differ
+diff --git a/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex.cpython-39.pyc b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex.cpython-39.pyc
+index 3753285..1ece3be 100644
+Binary files a/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex.cpython-39.pyc and b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex.cpython-39.pyc differ
+diff --git a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
+index 45726f1..92d7c5d 100644
+--- a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
++++ b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
+@@ -7,6 +7,7 @@ rank's CP slice of the packed sequence, 1/TP of it per rank under ``tp_sequence_
+ 
+ import logging
+ import math
++import os
+ from dataclasses import dataclass
+ 
+ import torch
+@@ -65,7 +66,12 @@ _RING_MAX_SCORE_NATS = 255.0
+ # Longest per-rank sequence the ring kernel is run at. On trn2 TP8 x CP8 it returns non-finite
+ # output at a 15 s request's ~13.6k rows a rank (and is exact at 10 s's ~9.8k); the gathered-K/V
+ # path is exact at both. Past this the blocks attend over gathered K/V.
+-_RING_MAX_LOCAL_ROWS = 10240
++_RING_MAX_LOCAL_ROWS = int(os.environ.get("PIKA_RING_MAX_LOCAL_ROWS", "10240"))
++# PIKA_RING_PROBE=1 (debug): every ring-eligible block also runs the ring kernel next to the
++# gathered-K/V path, keeps the gathered output, and folds (non-finite count of the ring output,
++# max |ring - gathered| over its finite entries, max |gathered|) into its ``ring_probe`` buffer
++# (running max over the request). Read it with ``ring_probe_report``.
++_RING_PROBE = os.environ.get("PIKA_RING_PROBE") == "1"
+ 
+ _FP32_MODULES = frozenset(DiffusersMiniMaxH3Transformer3DModel._keep_in_fp32_modules)
+ 
+@@ -135,15 +141,16 @@ class MiniMaxH3SwiGLU(nn.Module):
+ 
+     @torch.no_grad()
+     def quantize_fp8(self, rotate: bool) -> None:
+-        """Pack ``[up | gate]`` and ``down`` for ``fp8_linear`` (on the host, before ``.to``),
+-        and free the BF16 weights: the FFN then runs W8A8 (``_forward_fp8``)."""
+-        from sglang_neuron.diffusion.quantization.fp8_linear import hadamard_tile, pack_weight
++        """Pack up/gate (``[up | gate]`` stripes, for the fused SwiGLU) and ``down`` for
++        ``fp8_linear_v2`` (on the host, before ``.to``), and free the BF16 weights: the FFN then
++        runs W8A8 (``_forward_fp8``)."""
++        from sglang_neuron.diffusion.quantization.fp8_linear import hadamard_tile, pack_swiglu_weight, pack_weight
+ 
+         up, gate, down = (
+             w.detach().cpu().float() for w in (self.up_proj_weight, self.gate_proj_weight, self.down_proj_weight)
+         )
+         self._dim, self._inner = up.shape
+-        packed, scales = pack_weight(torch.cat([up, gate], dim=1), rotate=rotate)
++        packed, scales = pack_swiglu_weight(up, gate, rotate=rotate)
+         self.register_buffer("fp8_upgate", packed)
+         self.register_buffer("fp8_upgate_scales", scales)
+         packed, scales = pack_weight(down, rotate=rotate)
+@@ -155,12 +162,12 @@ class MiniMaxH3SwiGLU(nn.Module):
+         self.fp8 = True
+ 
+     def _forward_fp8(self, x: torch.Tensor) -> torch.Tensor:
+-        from sglang_neuron.diffusion.quantization.fp8_linear import fp8_linear
++        # Two kernels and nothing between them: up+gate writes silu(gate) * up itself, and
++        # neither pads nor crops the rows.
++        from sglang_neuron.diffusion.quantization.fp8_linear import fp8_linear_v2
+ 
+-        both = fp8_linear(x, self.fp8_upgate, self.fp8_upgate_scales, self.fp8_hadamard, 2 * self._inner)
+-        up, gate = both[:, : self._inner], both[:, self._inner :]
+-        intermediate = F.silu(gate) * up
+-        return fp8_linear(intermediate, self.fp8_down, self.fp8_down_scales, self.fp8_hadamard, self._dim)
++        hidden = fp8_linear_v2(x, self.fp8_upgate, self.fp8_upgate_scales, self.fp8_hadamard, swiglu=True)
++        return fp8_linear_v2(hidden, self.fp8_down, self.fp8_down_scales, self.fp8_hadamard, self._dim)
+ 
+     def forward(self, x: torch.Tensor, sp_lengths: tuple[int, int] | None = None) -> torch.Tensor:
+         # SP: rows are independent, so the padded gathered rows go through untrimmed.
+@@ -242,12 +249,30 @@ class MiniMaxH3Attention(nn.Module):
+ 
+         self.scale = 1.0 / (head_dim**0.5)
+         self.ring_bound_holds = True
++        if _RING_PROBE:
++            self.register_buffer("ring_probe", torch.zeros(3), persistent=False)
+ 
+     def update_ring_bound(self) -> None:
+         g_q = self.norm_q.weight.detach().to("cpu", torch.float32).abs().max()
+         g_k = self.norm_k.weight.detach().to("cpu", torch.float32).abs().max()
+         self.ring_bound_holds = float(self.head_dim**0.5 * g_q * g_k) <= _RING_MAX_SCORE_NATS
+ 
++    def _ring(self, q, k, v, kv_valid, num_pad):
++        return cp_ring_self_attention(
++            q, k, v, self.scale, self.cp_size, self.cp_group, self.cp_replica_groups, kv_valid, num_pad
++        )
++
++    def _gathered(self, q, k, v, num_pad):
++        # Keys are rotated before the gather. Token-major, the pad rows end the gathered
++        # sequence.
++        if self.cp_size > 1:
++            k = self.cp_group.all_gather(k.contiguous(), dim=1)
++            v = self.cp_group.all_gather(v.contiguous(), dim=1)
++        if num_pad:
++            k, v = k[:, :-num_pad], v[:, :-num_pad]
++        q, k, v = (t.transpose(1, 2) for t in (q, k, v))
++        return nki_attention(q, k, v, self.scale)
++
+     def forward(
+         self,
+         hidden_states: torch.Tensor,
+@@ -279,28 +304,18 @@ class MiniMaxH3Attention(nn.Module):
+ 
+         # Both paths return d-major [B, N, D, S], the layout o_proj takes. The row count is static
+         # per graph, so this picks one path per compiled shape.
+-        if self.ring_bound_holds and k.shape[1] <= _RING_MAX_LOCAL_ROWS:
+-            attn = cp_ring_self_attention(
+-                q,
+-                k,
+-                v,
+-                self.scale,
+-                self.cp_size,
+-                self.cp_group,
+-                self.cp_replica_groups,
+-                kv_valid,
+-                num_pad,
+-            )
++        probe = _RING_PROBE and self.ring_bound_holds and self.cp_size > 1
++        if self.ring_bound_holds and k.shape[1] <= _RING_MAX_LOCAL_ROWS and not probe:
++            attn = self._ring(q, k, v, kv_valid, num_pad)
+         else:
+-            # Keys are rotated before the gather. Token-major, the pad rows end the gathered
+-            # sequence.
+-            if self.cp_size > 1:
+-                k = self.cp_group.all_gather(k.contiguous(), dim=1)
+-                v = self.cp_group.all_gather(v.contiguous(), dim=1)
+-            if num_pad:
+-                k, v = k[:, :-num_pad], v[:, :-num_pad]
+-            q, k, v = (t.transpose(1, 2) for t in (q, k, v))
+-            attn = nki_attention(q, k, v, self.scale)
++            attn = self._gathered(q, k, v, num_pad)
++            if probe:
++                ring = self._ring(q, k, v, kv_valid, num_pad).float()
++                gathered = attn.float()
++                finite = torch.isfinite(ring)
++                diff = torch.where(finite, (ring - gathered).abs(), torch.zeros_like(ring))
++                stats = torch.stack([(~finite).sum().float(), diff.max(), gathered.abs().max()])
++                self.ring_probe.copy_(torch.maximum(self.ring_probe, stats))
+ 
+         out = o_proj(attn, self.o_proj_weight, self.o_proj_bias)
+         if sp_lengths is not None:
+@@ -795,3 +810,16 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+         exact = [i for i, b in enumerate(self.transformer_blocks) if not b.attn.ring_bound_holds]
+         if self.cp_size > 1 and exact:
+             logger.info("Blocks %s attend over gathered K/V: the ring bound does not hold.", exact)
++
++
++def ring_probe_report(transformer) -> list[tuple[int, list[float]]]:
++    """``(block, [ring non-finite count, max |ring - gathered|, max |gathered|])`` for every block
++    that ran the ``PIKA_RING_PROBE`` comparison on this rank (non-zero probes only)."""
++    rows = []
++    for index, block in enumerate(transformer.transformer_blocks):
++        probe = getattr(block.attn, "ring_probe", None)
++        if probe is not None:
++            values = probe.float().cpu().tolist()
++            if any(values):
++                rows.append((index, values))
++    return rows
+diff --git a/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py
+index 82f2e22..8f71a4e 100644
+--- a/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py
++++ b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py
+@@ -640,6 +640,15 @@ class NeuronPikaH3FlexModel(NeuronMiniMaxH3Model):
+         # (a 15 s decode does not fit beside them).
+         del hidden_states, audio_hidden_states, noise_pred, audio_noise_pred, device_noise, dit_inputs
+         torch.neuron.empty_cache()
++        if os.environ.get("PIKA_RING_PROBE") == "1":
++            from sglang_neuron.diffusion.models.minimax_h3.minimax_h3_transformer import ring_probe_report
++
++            for index, (bad, diff, peak) in ring_probe_report(self.transformer):
++                if self.is_output_rank or bad:
++                    logger.warning(
++                        "PIKA_RING_PROBE rank %d block %d rows %d: ring non-finite %d, max |ring - gathered| %.4g, "
++                        "max |gathered| %.4g", dist.get_rank(), index, int(token_tags.shape[0]), int(bad), diff, peak,
++                    )
+         if long_request:
+             self._park("transformer")
+         self._unpark("vae")
+diff --git a/sglang_neuron/diffusion/quantization/__pycache__/fp8_linear.cpython-39.pyc b/sglang_neuron/diffusion/quantization/__pycache__/fp8_linear.cpython-39.pyc
+new file mode 100644
+index 0000000..2fb71e5
+Binary files /dev/null and b/sglang_neuron/diffusion/quantization/__pycache__/fp8_linear.cpython-39.pyc differ
+diff --git a/sglang_neuron/diffusion/quantization/fp8_linear.py b/sglang_neuron/diffusion/quantization/fp8_linear.py
+index 0e03037..f4b1ae6 100644
+--- a/sglang_neuron/diffusion/quantization/fp8_linear.py
++++ b/sglang_neuron/diffusion/quantization/fp8_linear.py
+@@ -27,6 +27,7 @@ there at 1.30-1.69x over BF16 per projection); the rotation is new.
+ from __future__ import annotations
+ 
+ import functools
++import os
+ 
+ import torch
+ import torch.nn.functional as F
+@@ -43,7 +44,7 @@ def _kernel():
+     @nki.jit
+     def fp8_linear_kernel(
+         x, packed_weight, weight_scale, hadamard, m_tiles: int = 1, rotate: bool = False, out_n: int = 0,
+-        sequential_rows: bool = True, reuse_stationary: bool = False,
++        sequential_rows: bool = True, reuse_stationary: bool = False, affine_blocks: bool = False,
+     ):
+         M, K = x.shape
+         P, K128, N = packed_weight.shape
+@@ -65,7 +66,10 @@ def _kernel():
+             h_tile = nl.ndarray((128, 2, 256), dtype=nl.bfloat16, buffer=nl.sbuf)
+             nisa.dma_copy(dst=h_tile, src=hadamard)
+ 
+-        for block in nl.sequential_range(M // (block_m * shards)):
++        # ``affine_blocks``: row blocks are independent (disjoint output rows, per-block buffers),
++        # so the next block's quantize/transpose may overlap this block's matmuls.
++        block_range = nl.affine_range if affine_blocks else nl.sequential_range
++        for block in block_range(M // (block_m * shards)):
+             m0 = (block * shards + shard) * block_m
+             # The rotated, quantized activation, transposed once for every output tile.
+             x_transposed = nl.ndarray((128, K128, block_m), dtype=nl.float8_e4m3, buffer=nl.sbuf)
+@@ -240,6 +244,192 @@ def fp8_linear_launcher():
+     return wrap_nki_kernel(_kernel(), supported_lnc=(2,))
+ 
+ 
++def _kernel_v2():
++    import nki
++    import nki.isa as nisa
++    import nki.language as nl
++
++    def quantize_block(x, m0, valids, rows_q, row_scales, rotate, h_tile):
++        """Load, (rotate,) and quantize one block's row tiles into ``rows_q[:, mt, :]`` (row-major
++        E4M3) and ``row_scales[:, mt]``: DMA, Vector (and PE when rotating) work only."""
++        K = x.shape[1]
++        K128 = K // 128
++        for mt in range(len(valids)):
++            valid = valids[mt]
++            rows = nl.ndarray((128, K), dtype=nl.bfloat16, buffer=nl.sbuf)
++            if valid < 128:
++                # The rows past M never reach the output; zero them so they stay finite.
++                nisa.memset(dst=rows, value=0.0)
++            nisa.dma_copy(dst=rows[:valid, :], src=x[m0 + mt * 128 : m0 + mt * 128 + valid, :])
++            if rotate:
++                rows_t = nl.ndarray((128, K128, 128), dtype=nl.bfloat16, buffer=nl.sbuf)
++                for kt in nl.affine_range(K128):
++                    t_buffer = nl.ndarray((128, 128), dtype=nl.bfloat16, buffer=nl.psum)
++                    nisa.nc_transpose(dst=t_buffer, data=rows[:, kt * 128 : (kt + 1) * 128])
++                    nisa.tensor_copy(dst=rows_t[:, kt, :], src=t_buffer)
++                source = nl.ndarray((128, K), dtype=nl.bfloat16, buffer=nl.sbuf)
++                for g in nl.affine_range(K // 256):
++                    rotated = nl.ndarray((128, 256), dtype=nl.float32, buffer=nl.psum)
++                    for half in range(2):
++                        nisa.nc_matmul(
++                            dst=rotated,
++                            stationary=rows_t[:, 2 * g + half, :],
++                            moving=h_tile[:, half, :],
++                            accumulate=(half > 0),
++                        )
++                    nisa.tensor_copy(dst=source[:, g * 256 : (g + 1) * 256], src=rotated)
++            else:
++                source = rows
++            abs_rows = nl.ndarray((128, K), dtype=nl.bfloat16, buffer=nl.sbuf)
++            maximum = nl.ndarray((128, 1), dtype=nl.float32, buffer=nl.sbuf)
++            nisa.tensor_scalar_reduce(
++                dst=abs_rows, data=source, op0=nl.abs, operand0=0.0, reduce_op=nl.maximum, reduce_res=maximum
++            )
++            nisa.tensor_scalar(
++                dst=row_scales[:, mt : mt + 1], data=maximum, op0=nl.multiply, operand0=1.0 / 240.0,
++                op1=nl.maximum, operand1=1e-12,
++            )
++            inverse = nl.ndarray((128, 1), dtype=nl.float32, buffer=nl.sbuf)
++            nisa.reciprocal(dst=inverse, data=row_scales[:, mt : mt + 1])
++            nisa.tensor_scalar(
++                dst=rows_q[:, mt, :], data=source, op0=nl.multiply, operand0=inverse, engine=nisa.vector_engine
++            )
++
++    def transpose_block(rows_q, x_transposed, count, K128, group=8):
++        """The quantized row tiles onto the contraction-major ``x_transposed`` (PE transposes).
++        ``group`` transposes fill one PSUM bank (Trn2 FP8 transpose writes a byte every two PSUM
++        bytes: 8 x 256 B = 2 KB a partition) and leave it in one copy, on the Scalar engine: Vector
++        is busy quantizing the next block and rescaling this one's outputs."""
++        for mt in range(count):
++            for k0 in range(0, K128, group):
++                n = min(group, K128 - k0)
++                bank = nl.ndarray((128, group, 256), dtype=nl.float8_e4m3, buffer=nl.psum)
++                for j in range(n):
++                    nisa.nc_transpose(
++                        dst=bank[:, j, 0:256:2], data=rows_q[:, mt, (k0 + j) * 128 : (k0 + j + 1) * 128]
++                    )
++                nisa.tensor_copy(
++                    dst=x_transposed[:, k0 : k0 + n, mt * 128 : (mt + 1) * 128],
++                    src=bank[:, 0:n, 0:256:2],
++                    engine=nisa.engine.scalar,
++                )
++
++    def matmul_block(x_transposed, row_scales, m0, valids, packed_weight, weight_scale, result, out_n, swiglu):
++        count = len(valids)
++        K128, N = packed_weight.shape[1], packed_weight.shape[2]
++        for nt in nl.sequential_range(N // 512):
++            sums = [nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.psum) for _ in range(count)]
++            for kt in nl.affine_range(K128 // 2):
++                w_bytes = nl.ndarray((128, 2, 512), dtype=nl.int8, buffer=nl.sbuf)
++                # Hardware DGE: the GpSimd software descriptors were ~90% of GpSimd's time.
++                nisa.dma_copy(
++                    dst=w_bytes, src=packed_weight[:, kt * 2 : (kt + 1) * 2, nt * 512 : (nt + 1) * 512],
++                    dge_mode=nisa.dge_mode.hwdge,
++                )
++                w = w_bytes.view(nl.float8_e4m3)
++                for mt in range(count):
++                    nisa.nc_matmul(
++                        dst=sums[mt],
++                        stationary=x_transposed[:, kt * 2 : (kt + 1) * 2, mt * 128 : (mt + 1) * 128],
++                        moving=w,
++                        perf_mode="double_row",
++                        accumulate=(kt > 0),
++                    )
++            scales = nl.ndarray((128, 512), dtype=nl.float32, buffer=nl.sbuf)
++            nisa.dma_copy(dst=scales, src=weight_scale[:, nt * 512 : (nt + 1) * 512])
++            for mt in range(count):
++                valid = valids[mt]
++                r0 = m0 + mt * 128
++                if swiglu:
++                    # Stripe nt holds [up | gate] for hidden columns [nt*256, nt*256 + 256).
++                    gate = nl.ndarray((128, 256), dtype=nl.float32, buffer=nl.sbuf)
++                    nisa.scalar_tensor_tensor(
++                        dst=gate, data=sums[mt][:, 256:512], op0=nl.multiply, operand0=row_scales[:, mt : mt + 1],
++                        op1=nl.multiply, operand1=scales[:, 256:512],
++                    )
++                    activated = nl.ndarray((128, 256), dtype=nl.float32, buffer=nl.sbuf)
++                    nisa.activation(dst=activated, op=nl.silu, data=gate)
++                    up = nl.ndarray((128, 256), dtype=nl.float32, buffer=nl.sbuf)
++                    nisa.scalar_tensor_tensor(
++                        dst=up, data=sums[mt][:, 0:256], op0=nl.multiply, operand0=row_scales[:, mt : mt + 1],
++                        op1=nl.multiply, operand1=scales[:, 0:256],
++                    )
++                    output = nl.ndarray((128, 256), dtype=nl.bfloat16, buffer=nl.sbuf)
++                    nisa.tensor_tensor(dst=output, data1=up, data2=activated, op=nl.multiply)
++                    nisa.dma_copy(dst=result[r0 : r0 + valid, nt * 256 : (nt + 1) * 256], src=output[:valid, :])
++                else:
++                    output = nl.ndarray((128, 512), dtype=nl.bfloat16, buffer=nl.sbuf)
++                    nisa.scalar_tensor_tensor(
++                        dst=output, data=sums[mt], op0=nl.multiply, operand0=row_scales[:, mt : mt + 1],
++                        op1=nl.multiply, operand1=scales,
++                    )
++                    col0 = nt * 512
++                    width = min(512, out_n - col0)
++                    if width > 0:
++                        nisa.dma_copy(dst=result[r0 : r0 + valid, col0 : col0 + width], src=output[:valid, :width])
++
++    @nki.jit
++    def fp8_linear_v2_kernel(
++        x, packed_weight, weight_scale, hadamard, m_tiles: int = 4, rotate: bool = False, out_n: int = 0,
++        swiglu: bool = False,
++    ):
++        """Any ``M``: each LNC core takes a contiguous run of 128-row tiles (core 0 the odd one),
++        in blocks of ``m_tiles`` (a shorter last block, a partial last tile). Two activation slots:
++        block b+1 is quantized (DMA + Vector) while block b's matmuls run, and transposed on the
++        PE right after them. ``swiglu``: the weight's 512-column stripes are ``[up | gate]`` halves
++        (:func:`pack_swiglu_weight`) and the output is ``silu(gate) * up``, ``N / 2`` wide."""
++        M, K = x.shape
++        P, K128, N = packed_weight.shape
++        assert P == 128 and K128 * 128 == K and K % 256 == 0 and N % 512 == 0
++        assert weight_scale.shape == (128, N)
++        assert m_tiles in (1, 2, 3, 4)
++        if swiglu:
++            out_n = N // 2
++        elif out_n == 0:
++            out_n = N
++        result = nl.ndarray((M, out_n), dtype=nl.bfloat16, buffer=nl.shared_hbm)
++        shards = nl.num_programs(axes=0)
++        shard = nl.program_id(axis=0)
++        n_tiles = (M + 127) // 128
++        per_shard, extra = n_tiles // shards, n_tiles % shards
++        tile_lo = shard * per_shard + min(shard, extra)
++        tile_count = per_shard + (1 if shard < extra else 0)
++        blocks = []
++        tile = tile_lo
++        while tile < tile_lo + tile_count:
++            count = min(m_tiles, tile_lo + tile_count - tile)
++            blocks.append((tile * 128, [min(128, M - (tile + i) * 128) for i in range(count)]))
++            tile += count
++
++        h_tile = None
++        if rotate:
++            h_tile = nl.ndarray((128, 2, 256), dtype=nl.bfloat16, buffer=nl.sbuf)
++            nisa.dma_copy(dst=h_tile, src=hadamard)
++        rows_q = [nl.ndarray((128, m_tiles, K), dtype=nl.float8_e4m3, buffer=nl.sbuf) for _ in range(2)]
++        x_t = [nl.ndarray((128, K128, m_tiles * 128), dtype=nl.float8_e4m3, buffer=nl.sbuf) for _ in range(2)]
++        row_scales = [nl.ndarray((128, m_tiles), dtype=nl.float32, buffer=nl.sbuf) for _ in range(2)]
++        if len(blocks) > 0:
++            quantize_block(x, blocks[0][0], blocks[0][1], rows_q[0], row_scales[0], rotate, h_tile)
++            transpose_block(rows_q[0], x_t[0], len(blocks[0][1]), K128)
++        for b in range(len(blocks)):
++            slot = b % 2
++            if b + 1 < len(blocks):
++                quantize_block(x, blocks[b + 1][0], blocks[b + 1][1], rows_q[1 - slot], row_scales[1 - slot], rotate, h_tile)
++            matmul_block(x_t[slot], row_scales[slot], blocks[b][0], blocks[b][1], packed_weight, weight_scale, result, out_n, swiglu)
++            if b + 1 < len(blocks):
++                transpose_block(rows_q[1 - slot], x_t[1 - slot], len(blocks[b + 1][1]), K128)
++        return result
++
++    return fp8_linear_v2_kernel
++
++
++@functools.cache
++def fp8_linear_v2_launcher():
++    from sglang_neuron.diffusion.neuron_api import wrap_nki_kernel
++
++    return wrap_nki_kernel(_kernel_v2(), supported_lnc=(2,))
++
++
+ # --- host side -----------------------------------------------------------------------------------
+ 
+ 
+@@ -331,6 +521,7 @@ def fp8_linear(
+     m_tiles: int = 4,
+     sequential_rows: bool | None = None,
+     reuse_stationary: bool = False,
++    affine_blocks: bool | None = None,
+ ) -> torch.Tensor:
+     """``x @ W`` for ``x`` ``[M, K]`` BF16 on the device (any ``M``: rows are padded to the
+     kernel's ``512 * m_tiles`` / 2-core granularity and cropped), ``[M, out_n]`` BF16."""
+@@ -348,5 +539,45 @@ def fp8_linear(
+     out = fp8_linear_launcher()(
+         x.contiguous(), packed, scales, hadamard, m_tiles=m_tiles, rotate=rotate, out_n=out_n,
+         sequential_rows=sequential_rows, reuse_stationary=reuse_stationary,
++        affine_blocks=bool(int(os.environ.get("PIKA_FP8_AFFINE_BLOCKS", "0"))) if affine_blocks is None else affine_blocks,
+     )
+     return out[:rows] if pad else out
++
++
++def pack_swiglu_weight(up: torch.Tensor, gate: torch.Tensor, rotate: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
++    """``[K, inner]`` up and gate weights as one packed ``[K, 2 * inner]`` weight whose 512-column
++    stripes are ``[up | gate]`` halves of 256 hidden columns each, for ``fp8_linear_v2(...,
++    swiglu=True)``. ``inner`` must be a multiple of 256."""
++    K, inner = up.shape
++    if inner % 256 or gate.shape != up.shape:
++        raise ValueError("up and gate must be [K, inner] with inner a multiple of 256")
++    stripes = [torch.cat([up[:, c : c + 256], gate[:, c : c + 256]], 1) for c in range(0, inner, 256)]
++    return pack_weight(torch.cat(stripes, 1), rotate=rotate)
++
++
++def reference_swiglu(x: torch.Tensor, packed: torch.Tensor, scales: torch.Tensor, rotate: bool) -> torch.Tensor:
++    """Host reference of ``fp8_linear_v2(..., swiglu=True)``: ``silu(gate) * up`` of the
++    quantized projection, ``[M, N / 2]`` float32."""
++    both = reference_linear(x, packed, scales, packed.shape[2], rotate)
++    halves = both.reshape(both.shape[0], -1, 2, 256)
++    return (F.silu(halves[:, :, 1]) * halves[:, :, 0]).reshape(both.shape[0], -1)
++
++
++def fp8_linear_v2(
++    x: torch.Tensor,
++    packed: torch.Tensor,
++    scales: torch.Tensor,
++    hadamard: torch.Tensor | None,
++    out_n: int = 0,
++    swiglu: bool = False,
++    m_tiles: int = 4,
++) -> torch.Tensor:
++    """``x @ W`` (or, with ``swiglu``, ``silu(x @ W_gate) * (x @ W_up)`` for a
++    :func:`pack_swiglu_weight` weight) for a BF16 ``[M, K]`` ``x``, any ``M``, with no padding or
++    cropping around the kernel."""
++    rotate = hadamard is not None
++    if hadamard is None:
++        hadamard = scales  # unused; any tensor fills the slot
++    return fp8_linear_v2_launcher()(
++        x.contiguous(), packed, scales, hadamard, m_tiles=m_tiles, rotate=rotate, out_n=out_n, swiglu=swiglu
++    )
+diff --git a/tests/test_fp8_linear.py b/tests/test_fp8_linear.py
+index e60a249..3e42b43 100644
+--- a/tests/test_fp8_linear.py
++++ b/tests/test_fp8_linear.py
+@@ -5,7 +5,9 @@ rotation and packing, and that the rotated product equals the unrotated one befo
+ ``TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest tests/test_fp8_linear.py``
+ """
+ 
++import pytest
+ import torch
++import torch.nn.functional as F
+ 
+ from sglang_neuron.diffusion.quantization import fp8_linear as q
+ 
+@@ -76,3 +78,22 @@ def test_rotation_helps_int8_not_fp8():
+     assert int8[True] < 0.5 * int8[False], int8
+     assert 0.9 < fp8[True] / fp8[False] < 1.15, fp8
+     assert fp8[False] < 0.04
++
++
++def test_swiglu_packing_matches_unfused():
++    """``pack_swiglu_weight`` interleaves 256-column [up | gate] stripes; ``reference_swiglu`` of
++    it equals silu(gate) * up computed from the separately packed projections (the per-column
++    scales do not depend on the column order)."""
++    torch.manual_seed(0)
++    K, inner, M = 512, 768, 64
++    up, gate = torch.randn(K, inner) / 20, torch.randn(K, inner) / 20
++    x = torch.randn(M, K)
++    packed, scales = q.pack_swiglu_weight(up, gate)
++    assert packed.shape == (128, K // 128, 2 * inner)
++    fused = q.reference_swiglu(x, packed, scales, False)
++    pu, su = q.pack_weight(up)
++    pg, sg = q.pack_weight(gate)
++    unfused = F.silu(q.reference_linear(x, pg, sg, inner, False)) * q.reference_linear(x, pu, su, inner, False)
++    torch.testing.assert_close(fused, unfused, rtol=1e-5, atol=1e-6)
++    with pytest.raises(ValueError):
++        q.pack_swiglu_weight(up[:, :300], gate[:, :300])

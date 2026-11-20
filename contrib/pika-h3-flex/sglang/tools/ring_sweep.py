@@ -10,7 +10,9 @@
 # so a rank can rebuild its whole ring's K/V for the reference (softmax is order-independent over
 # keys, so the ring order does not matter).
 # 7 heads x 128 = the DiT's per-TP-rank shape at TP8. Env: HEADS (7), SCALE_IN (1.0, input std),
-# NUM_PAD (0, zero pad keys ending the sequence on the last rank).
+# NUM_PAD (0, zero pad keys ending the sequence on the last rank of the ring), GAIN_BLOCK (unset:
+# plain randn; N: Q and K RMS-normalized and scaled by DiT block N's QK-norm gains, TP rank 0's
+# heads, from /models/MiniMax-H3/transformer, as the DiT feeds the kernel).
 import os, sys, time
 
 import torch
@@ -43,9 +45,27 @@ ring_size = len(ring)
 REPORT = {groups[0][0], groups[0][-1], groups[-1][-1]}
 
 
+gains = None
+if os.environ.get("GAIN_BLOCK"):
+    import json
+
+    from safetensors import safe_open
+
+    tdir = "/models/MiniMax-H3/transformer"
+    wmap = json.load(open(f"{tdir}/diffusion_pytorch_model.safetensors.index.json"))["weight_map"]
+    gains = []
+    for name in ("norm_q", "norm_k"):
+        key = f"transformer_blocks.{os.environ['GAIN_BLOCK']}.attn.{name}.weight"
+        with safe_open(f"{tdir}/{wmap[key]}", "pt") as f:
+            gains.append(f.get_tensor(key).float().reshape(-1)[-D:])  # per-head-dim gain [D]
+
+
 def draw(r, rows):
     g = torch.Generator().manual_seed(1000 + r)
     q, k, v = (torch.randn(1, rows, H, D, generator=g) * std for _ in range(3))
+    if gains is not None:  # RMSNorm over head_dim, then the block's gain (as norm_q / norm_k)
+        q = q * torch.rsqrt(q.pow(2).mean(-1, keepdim=True) + 1e-6) * gains[0]
+        k = k * torch.rsqrt(k.pow(2).mean(-1, keepdim=True) + 1e-6) * gains[1]
     if num_pad and r == ring[-1]:  # pad keys end the sequence: zero K and V
         k[:, rows - num_pad :] = 0
         v[:, rows - num_pad :] = 0
