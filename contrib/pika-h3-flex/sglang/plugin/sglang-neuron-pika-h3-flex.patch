@@ -885,10 +885,10 @@ index d36c616..5ce7012 100644
  
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py
 new file mode 100644
-index 0000000..cce29d7
+index 0000000..42b68b9
 --- /dev/null
 +++ b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py
-@@ -0,0 +1,582 @@
+@@ -0,0 +1,631 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Pika H3 Flex (``Pika-Labs/Pika-H3-Flex``) t2va and fl2va on Neuron.
 +
@@ -1129,6 +1129,36 @@ index 0000000..cce29d7
 +        pass
 +
 +
++_UNLOAD_SYMBOLS = (
++    "_ZN2at6neuron21NeuronResourceManager8InstanceEv",
++    "_ZN2at6neuron21NeuronResourceManager19GetModelHandleCacheEv",
++    "_ZN2at6neuron16ModelHandleCache5ClearEv",
++)
++
++
++def unload_neffs() -> None:
++    """Unload every NEFF this process has loaded onto its cores.
++
++    torch-neuronx keeps a loaded NEFF (its code, and the DMA spill rings its compiler sized for
++    it) in ``ModelHandleCache`` for the life of the process and binds no way to drop one, so the
++    encodes' NEFFs stay resident while the DiT's loads. This calls the cache's ``Clear()``: each
++    handle is unloaded (``nrt_unload``) once no queued execution still holds it, and the next
++    call of a graph loads it again from the compiled NEFF torch-neuronx kept in host memory (no
++    recompile). Every rank calls it at the same point. Synchronizes the device first."""
++    import ctypes
++
++    import torch_neuronx
++
++    torch.neuron.synchronize()
++    lib = ctypes.CDLL(torch_neuronx._C.__file__)
++    instance, get_cache, clear = (getattr(lib, name) for name in _UNLOAD_SYMBOLS)
++    instance.restype = get_cache.restype = ctypes.c_void_p
++    get_cache.argtypes = clear.argtypes = [ctypes.c_void_p]
++    clear.restype = None
++    clear(get_cache(instance()))
++    torch.neuron.synchronize()
++
++
 +class SharedHostCopy:
 +    """One host copy of a module's parameters per ``share_key``, in ``/dev/shm``, mapped by every
 +    rank that holds those weights. The lowest such rank writes it (from its device copy, before
@@ -1189,6 +1219,10 @@ index 0000000..cce29d7
 +    # The VAE also waits on the host past this many (a 15 s t2va request is ~109k and fits
 +    # without; ref2va with image and video references is past it).
 +    park_vae_above_rows = 110_000
++    # Past this many rows (None: never), every loaded NEFF is unloaded before the DiT's first
++    # step and again before the next request's encodes (``unload_neffs``): the encodes' NEFFs
++    # would otherwise keep their spill rings and scratchpad beside the DiT's.
++    unload_neffs_above_rows: int | None = None
 +
 +    def __init__(self, model_path: str, *, adapter_path: str | None = None, **kwargs):
 +        super().__init__(model_path, **kwargs)
@@ -1224,6 +1258,8 @@ index 0000000..cce29d7
 +        # Modules whose weights wait on the host (``_park``), and their host copies.
 +        self._parked: set[str] = set()
 +        self._host_copies: dict[str, dict] = {}
++        # The last request unloaded the encodes' NEFFs for its DiT: unload its DiT's for the next.
++        self._unload_neffs_pending = False
 +
 +    def _finish_transformer(self):
 +        """The adapter merge, then the base's FP8 packing (of the merged weights)."""
@@ -1255,6 +1291,7 @@ index 0000000..cce29d7
 +        if generator is None:
 +            generator = torch.Generator().manual_seed(0)
 +        self._generator = generator
++        self._begin_request()
 +        try:
 +            video, audio, metrics = super().generate(
 +                prompt, generator=generator, num_steps=num_steps, **kwargs
@@ -1263,6 +1300,13 @@ index 0000000..cce29d7
 +            self._generator = None
 +        metrics["task"] = f"pika {metrics['task']}"
 +        return video, audio, metrics
++
++    def _begin_request(self) -> None:
++        """Before a request's encodes: drop the last long request's DiT NEFFs (see
++        ``unload_neffs_above_rows``)."""
++        if self._unload_neffs_pending:
++            self._unload_neffs_pending = False
++            unload_neffs()
 +
 +    def _park(self, name: str) -> None:
 +        """Point ``name``'s (``transformer`` or ``vae``) parameters at a host copy and free their
@@ -1361,6 +1405,11 @@ index 0000000..cce29d7
 +        torch.neuron.empty_cache()
 +        trim_host_memory()
 +        long_request = int(token_tags.shape[0]) > self.park_above_rows
++        if self.unload_neffs_above_rows is not None and int(token_tags.shape[0]) > self.unload_neffs_above_rows:
++            unload_neffs()
++            self._unload_neffs_pending = True
++            if self.is_output_rank:
++                logger.info("Pika: unloaded the encodes' NEFFs before the DiT (%d rows)", int(token_tags.shape[0]))
 +        if int(token_tags.shape[0]) > self.park_vae_above_rows:
 +            self._park("vae")
 +        self._unpark("transformer")
@@ -1473,10 +1522,10 @@ index 0000000..cce29d7
 +        return video_rows, audio_rows, step_marks
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex_ref2va.py b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex_ref2va.py
 new file mode 100644
-index 0000000..c4fd35f
+index 0000000..f74c37a
 --- /dev/null
 +++ b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex_ref2va.py
-@@ -0,0 +1,585 @@
+@@ -0,0 +1,590 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Pika H3 Flex ref2va (multimodal references to video + audio) on Neuron.
 +
@@ -1761,6 +1810,10 @@ index 0000000..c4fd35f
 +    (``tools/pika_h3_flex_tree.py --partition ref2va``)."""
 +
 +    tasks = ("ref2va",)
++    # An image reference's vision tokens make the text encoder's NEFFs big (one keeps a 4.6 GB
++    # scratchpad): beside them, the DiT of a 5 s target with two 2048-px images and a 5 s video
++    # (~96k rows) fails to load its spill rings. A 5 s video reference alone (81.6k) fits.
++    unload_neffs_above_rows = 85_000
 +
 +    def __init__(self, model_path: str, *, adapter_path: str | None = None, **kwargs):
 +        super().__init__(
@@ -1927,6 +1980,7 @@ index 0000000..c4fd35f
 +        pika_knots(num_steps)
 +        if generator is None:
 +            generator = torch.Generator().manual_seed(0)
++        self._begin_request()
 +        # References never bind the canvas: the target's own (16:9 at 768 unless given).
 +        height, width, num_frames = self.resolve_geometry(height, width, num_frames)
 +        num_latent_frames = video_latent_num_frames(num_frames, VAE_FRAMES_PER_CHUNK, VAE_LATENTS_PER_CHUNK)

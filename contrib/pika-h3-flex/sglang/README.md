@@ -45,7 +45,7 @@ so warm up servers before taking traffic (`sglang serve --warmup-mode request`).
 
 Stock SGLang-Neuron keeps, per logical core (24 GB): the 6.5 GB text-encoder shard (replicated
 over all 8 CP groups), the 8.3 GB DiT shard and a VAE copy. 15 s failed to load its DiT NEFF
-(`NRT_RESOURCE`), and so did a 5 s + 5 s-reference ref2va request (~81k rows). Three changes:
+(`NRT_RESOURCE`), and so did a 5 s + 5 s-reference ref2va request (~81k rows). Four changes:
 
 1. **Text encoder as a pipeline over the CP group** (`encoders.py`, `stage_group`): CP rank *s*
    holds Qwen3-VL blocks `stage_layer_ranges(50, 8)[s]` (7,7,6,6,6,6,6,6) and only stage 0 the
@@ -61,6 +61,14 @@ over all 8 CP groups), the 8.3 GB DiT shard and a VAE copy. 15 s failed to load 
    80k generated rows). A 15 s DiT NEFF keeps ~8 GB of DMA spill rings resident per HBM, which
    leaves the VAE decode ~0.2 GB; the host copy is made once, so each 15 s request pays one
    ~8 GB/core host-to-device copy (~1 s) and, once per process, a DiT graph recompile.
+4. **Loaded NEFFs unloaded before a long ref2va request's DiT** (`unload_neffs`, above 85k rows,
+   ref2va only; **pending verification on the full run**). torch-neuronx keeps every loaded NEFF
+   (code, DMA spill rings, scratchpad reservation) for the life of the process, with no unload API.
+   With image references, the encode-phase NEFFs (one holds a 4.6 GB scratchpad) left the DiT's
+   ~10 GB of spill rings per HBM no room (`NRT_RESOURCE`). `unload_neffs` calls torch-neuronx's
+   exported `ModelHandleCache::Clear()` through ctypes: every NEFF is `nrt_unload`ed, and the next
+   call reloads it from the host copy of the NEFF, with no recompile. It runs again before the next
+   request's encodes.
 
 ## What the port does
 
@@ -99,6 +107,9 @@ the Pika class to the MiniMax-H3 profile.
 | `Dockerfile` | The image + ffmpeg (`sglang-neuron-pika:v0.1.0`), needed for ref2va media |
 | `bench_h3.py` | `DiffGenerator` benchmark (t2va/fl2va/ref2va `--ref video=file://...`, per-stage metrics as JSON) |
 | `tools/check_sinc_resample.py` | The soundtrack resampler vs torchaudio (bit-exact) |
+| `tools/video_compare.py`, `tools/psnr.py`, `tools/audio_corr.py` | Video PSNR/SSIM between outputs, frames vs a keyframe, soundtrack 50 ms envelope correlation |
+| `tools/frames.py`, `tools/grid.py` | Dump frames as PNG, build the `results/*_grid.jpg` thumbnails |
+| `tools/memmon.sh`, `tools/prof_fp8.py` | Host memory per worker; compile one FP8 kernel call for `neuron-profile` |
 | `run_container.sh` | Run the SGLang-Neuron image with devices, models, cache and (optionally) the patched plugin mounted |
 | `results/` | Benchmark JSON and frame grids |
 
@@ -228,8 +239,9 @@ throughput in this layout, which needs a device profile (`neuron-profile`) to se
 
 ## Known gaps / next steps
 
-1. **ref2va image references** (2048-px short edge each, ~7k rows + ~7k vision tokens) and
-   longer references: see the status below.
+1. **ref2va image references** (2048-px short edge each, ~7k rows + ~7k vision tokens): the
+   DiT NEFF failed to load beside the encode-phase NEFFs (device memory, not host). Fixed by
+   `unload_neffs` (*Memory*, item 4); the end-to-end run is pending. Longer references are untested.
 2. **BF16 merge precision**: merging into BF16 weights loses 12–57% of the adapter update by norm
    (cosine 0.84–0.999 to the exact update, measured per module on blocks 0/25/49). That error is
    ~0.1% of the weight, the same size as BF16 rounding of the base weights. SGLang's CUDA Pika
