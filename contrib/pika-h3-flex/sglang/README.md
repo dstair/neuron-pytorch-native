@@ -5,8 +5,9 @@ Port of Pika-H3-Flex (MiniMax-H3 + Pika's six-step LoRA adapter) to the
 ([recipe](https://github.com/sgl-project/sglang-neuron/blob/main/docs/model-recipes/minimax-h3.md)),
 on PyTorch Native (torch-neuronx 2.14.3), trn2.48xlarge, TP=8 × CP=8 on 64 logical cores.
 
-It replaces the vLLM-Omni port in this directory (`../deploy/apply_*.py`) for t2va and fl2va,
-and is **about 10× faster per request**.
+It covers t2va, fl2va (first/last keyframes), **15 s** clips and **ref2va with video
+references** (with their soundtrack). It replaces the vLLM-Omni port in this directory
+(`../deploy/apply_*.py`) for those tasks, and is **about 3–10× faster per request**.
 
 ## Results (trn2.48xlarge, 768×1344, 124 frames = 5.2 s @ 24 fps + 32 kHz stereo, warm)
 
@@ -18,8 +19,15 @@ and is **about 10× faster per request**.
 | Pika fl2va, first keyframe, 6 steps | 83.5 s | **8.3 s** (frame 0 vs keyframe: 37.0 dB) |
 | Pika fl2va, first + last keyframe, 6 steps | — | **9.3 s** (frame 0: 37.4 dB, frame 123: 34.7 dB) |
 | Pika t2va **10 s** (243 frames), 6 steps | — | **20.8 s** (2.5 s/step, VAE 3.4 s) |
-| Pika t2va 15 s (362 frames) | 144 s (TP8×CP8 + host weight swap) | **does not fit** (device OOM, see below) |
+| Pika t2va **15 s** (362 frames), 6 steps | 144 s (TP8×CP8 + host weight swap) | **45.4 s** (5.6 s/step, VAE 4.4 s) |
+| Pika **ref2va**, 5 s reference video (+soundtrack) → 5 s, 6 steps | — | **49.2 s** (ref encode 19.2 s, 3.1 s/step, 81.6k rows) |
 | MiniMax-H3 base t2va, 50 steps (49 DiT forwards) | — | **44.0 s** (0.84–0.90 s/step) |
+
+15 s: the third warm request. The second one pays a one-off ~67 s on its first step: the DiT
+graph recompiles once after its weights first come back from the host (see *Memory*). ref2va:
+the robot follows the reference dancer's poses, and the output soundtrack's 50 ms loudness
+envelope correlates 0.992 with the reference's (0.23 for an unrelated clip); see
+`results/r2v_grid.jpg`.
 
 Throughput: one 64-core engine at 7.6 s/request is ~470 req/h; the vLLM port's ceiling was
 8 × TP=8 engines ≈ 350 req/h. So this is ~11× lower latency and ~1.3× higher throughput on the
@@ -33,15 +41,26 @@ SGLang's request metrics, recorded on rank 0. Raw logs: `results/`.
 a warm cache, the first request of a process spends ~200–300 s loading the NEFFs onto all 64 ranks,
 so warm up servers before taking traffic (`sglang serve --warmup-mode request`).
 
-### Duration ceiling
+### Memory: what made 15 s and ref2va fit
 
-The SGLang-Neuron MiniMax-H3 pipeline (and so this port) **does not fit 15 s (362 frames)**.
-Every rank fails to allocate device memory while it loads the DiT NEFF (`NRT_RESOURCE`,
-`dmem_alloc_internal`). Each rank keeps its 6.5 GB text-encoder shard (replicated over the 8 CP
-groups), its 8.3 GB DiT shard and a VAE copy resident: 17.3 GB of the 24 GB per logical core
-before activations. The recipe accepts 4–15 s but only demonstrates 5 s. 10 s fits (peak 18.3 GB allocated); the
-limit lies somewhere between 10 and 15 s.
-The vLLM port reached 15 s only by swapping weights to host.
+Stock SGLang-Neuron keeps, per logical core (24 GB): the 6.5 GB text-encoder shard (replicated
+over all 8 CP groups), the 8.3 GB DiT shard and a VAE copy. 15 s failed to load its DiT NEFF
+(`NRT_RESOURCE`), and so did a 5 s + 5 s-reference ref2va request (~81k rows). Three changes:
+
+1. **Text encoder as a pipeline over the CP group** (`encoders.py`, `stage_group`): CP rank *s*
+   holds Qwen3-VL blocks `stage_layer_ranges(50, 8)[s]` (7,7,6,6,6,6,6,6) and only stage 0 the
+   embedding and vision tower; `(hidden, residual)` hop stage to stage over the CP group's Gloo
+   twin. 17.25 → 12.07 GB allocated per core, **bit-identical output** (same video pixels), no
+   host-RAM cost (the alternative, parking the encoder on the host, OOM-killed the 2 TB host).
+   On for Pika (`text_encoder_stages`), off for base MiniMax-H3.
+2. **Ring attention limited to ≤ 10,240 rows per core** (`_RING_MAX_LOCAL_ROWS`). The NKI
+   const-max ring kernel returns all-non-finite output at 15 s (~13.6k rows/core) and is exact at
+   10 s (~9.8k); past the limit every block attends over all-gathered K/V, which a standalone test
+   showed exact at the 15 s shape (13.6k × 109k). Kernel bug not root-caused.
+3. **DiT weights parked on the host during a long request's decode** (`_park_transformer`, above
+   80k generated rows). A 15 s DiT NEFF keeps ~8 GB of DMA spill rings resident per HBM, which
+   leaves the VAE decode ~0.2 GB; the host copy is made once, so each 15 s request pays one
+   ~8 GB/core host-to-device copy (~1 s) and, once per process, a DiT graph recompile.
 
 ## What the port does
 
@@ -76,8 +95,10 @@ the Pika class to the MiniMax-H3 profile.
 
 | Path | |
 |---|---|
-| `plugin/sglang-neuron-pika-h3-flex.patch` | The change against sglang-neuron. It applies to both the v0.1.0 image's plugin (`20433da`) and GitHub main `4e24326` (their MiniMax-H3 code is identical). Adds `pika_h3_flex.py`, `tools/pika_h3_flex_tree.py` and `tests/test_pika_h3_flex.py` |
-| `bench_h3.py` | `DiffGenerator` benchmark (t2va/fl2va, per-stage metrics as JSON) |
+| `plugin/sglang-neuron-pika-h3-flex.patch` | The change against sglang-neuron. It applies to both the v0.1.0 image's plugin (`20433da`) and GitHub main `4e24326` (their MiniMax-H3 code is identical). Adds `pika_h3_flex.py`, `pika_h3_flex_ref2va.py`, `tools/pika_h3_flex_tree.py` and `tests/test_pika_h3_flex.py`; changes `encoders.py` (video blocks, CP pipeline), `minimax_h3_transformer.py` (ring limit), the pipeline glue |
+| `Dockerfile` | The image + ffmpeg (`sglang-neuron-pika:v0.1.0`), needed for ref2va media |
+| `bench_h3.py` | `DiffGenerator` benchmark (t2va/fl2va/ref2va `--ref video=file://...`, per-stage metrics as JSON) |
+| `tools/check_sinc_resample.py` | The soundtrack resampler vs torchaudio (bit-exact) |
 | `run_container.sh` | Run the SGLang-Neuron image with devices, models, cache and (optionally) the patched plugin mounted |
 | `results/` | Benchmark JSON and frame grids |
 
@@ -86,23 +107,33 @@ the Pika class to the MiniMax-H3 profile.
 ```bash
 # Box: trn2.48xlarge, Ubuntu 26.04 "torch-neuronx 2.14.0" DLAMI (PyTorch Native, no torch_xla).
 # deploy/boxsg.sh run '...'
-IMAGE=public.ecr.aws/neuron/pytorch-inference-sglang-neuron:v0.1.0-neuron-py314-sdk-2.33.0-ubuntu26.04
-docker pull $IMAGE
+BASE=public.ecr.aws/neuron/pytorch-inference-sglang-neuron:v0.1.0-neuron-py314-sdk-2.33.0-ubuntu26.04
+docker pull $BASE && docker build -t sglang-neuron-pika:v0.1.0 .   # + ffmpeg (Dockerfile)
+IMAGE=sglang-neuron-pika:v0.1.0; export IMAGE                       # run_container.sh reads IMAGE
 
 # Weights: MiniMax-H3 (t2va/fl2va components, ~135 GB) + Pika-H3-Flex (adapter + configs)
 B=s3://pika-h3-transfer-933591302813-apse4; export AWS_REGION=ap-southeast-4
 s5cmd --numworkers 64 sync "$B/MiniMax-H3/*" /data/models/MiniMax-H3/
 s5cmd --numworkers 64 sync "$B/Pika-H3-Flex/*" /data/models/Pika-H3-Flex/
+# ref2va also needs transformer_ref/ (66 GB) and ref2va/: in the models bucket
+s5cmd --numworkers 64 sync "s3://dstair-neuron-models-ap-southeast-4/MiniMax-H3/transformer_ref/*" /data/models/MiniMax-H3/transformer_ref/
+s5cmd --numworkers 64 sync "s3://dstair-neuron-models-ap-southeast-4/Pika-H3-Flex/*" /data/models/Pika-H3-Flex/
 
 # Patched plugin: the image's own /opt/sglang-neuron/sglang_neuron + the patch (what was tested;
 # mounting GitHub main's tree instead would also swap non-MiniMax files, e.g. compile_cache.py)
 mkdir -p /data/sglang-neuron && C=$(docker create $IMAGE)
 docker cp $C:/opt/sglang-neuron/sglang_neuron /data/sglang-neuron/ && docker rm $C
 git -C /data/sglang-neuron init -q && git -C /data/sglang-neuron apply /path/to/plugin/sglang-neuron-pika-h3-flex.patch
+# The patch edits encoders.py, which the compile-cache guard hashes (it touches no NKI kernel):
+# stamp an existing cache with the patched tree's digest, or start from an empty one.
+docker run --rm -v /data/sglang-neuron:/src -v /data/cache:/cache -w /src -e PYTHONPATH=/src \
+  -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 --entrypoint python3 $IMAGE -m sglang_neuron.backend.compile_cache stamp /cache/neff /cache/hlo
 
 # The Pika checkpoint tree (relative symlinks + model_index.json)
 python3 /data/sglang-neuron/tools/pika_h3_flex_tree.py --minimax-h3 /data/models/MiniMax-H3 \
   --pika /data/models/Pika-H3-Flex --out /data/models/Pika-H3-Flex-Neuron
+python3 /data/sglang-neuron/tools/pika_h3_flex_tree.py --partition ref2va --minimax-h3 /data/models/MiniMax-H3 \
+  --pika /data/models/Pika-H3-Flex --out /data/models/Pika-H3-Flex-Ref2VA-Neuron
 
 # Benchmark (offline DiffGenerator)
 PLUGIN_SRC=/data/sglang-neuron ./run_container.sh pika -- \
@@ -110,6 +141,9 @@ PLUGIN_SRC=/data/sglang-neuron ./run_container.sh pika -- \
 PLUGIN_SRC=/data/sglang-neuron ./run_container.sh pika -- \
   python3 /bench/bench_h3.py --model /models/Pika-H3-Flex-Neuron --task fl2va \
   --keyframe file:///bench/first.png --last-keyframe file:///bench/last.png --runs 5:6,5:6
+PLUGIN_SRC=/data/sglang-neuron ./run_container.sh pika -- \
+  python3 /bench/bench_h3.py --model /models/Pika-H3-Flex-Ref2VA-Neuron --task ref2va \
+  --ref video=file:///bench/refs/motion.mp4 --runs 5:6,5:6 --prompt "... the motion of @Video1 ..."
 
 # Server: same as the MiniMax-H3 recipe with the Pika tree as --model-path
 PLUGIN_SRC=/data/sglang-neuron ./run_container.sh pika -- sglang serve --model-type diffusion \
@@ -122,21 +156,33 @@ Unit tests (CPU math, real SGLang shard loaders; need one Neuron device for the 
 ```bash
 docker run --rm --device /dev/neuron0 -e NEURON_RT_VISIBLE_CORES=0 -v /data/sglang-neuron:/src -w /src \
   --entrypoint bash $IMAGE -c "pip install -q pytest; PYTHONPATH=/src python3 -m pytest -q tests/test_pika_h3_flex.py"
-# 13 passed: LoRA merge == W + B@A on every TP rank; schedule/renoise == diffusers main
+# 19 passed, 1 skipped (torchaudio): LoRA merge == W + B@A on every TP rank; schedule/renoise ==
+# diffusers main; frozen reference-audio rows; video-block split; pipeline stage ranges
 ```
+
+## ref2va
+
+`models/minimax_h3/pika_h3_flex_ref2va.py`, `NeuronPikaH3FlexRef2VAModel`: the ref2va partition
+(`transformer_ref/` + `ref2va/adapter.safetensors`, a separate engine and checkpoint tree:
+`tools/pika_h3_flex_tree.py --partition ref2va`). It follows Pika's ref2va blocks, reusing
+diffusers' MiniMax-H3 ref2va host functions (checked identical to Pika's copies): references
+normalized onto 24 fps / the tier canvas / 32 kHz (torchaudio's sinc resampler reimplemented,
+bit-exact, `tools/check_sinc_resample.py`); the Qwen3-VL presentation with `<Video k>:` and 2 fps
+timestamped vision blocks (video support added to the Neuron text encoder); videos encoded by the
+VAE clip by clip, soundtracks by the audio VAE's encoder on rank 0's host; visual references held
+at t = 0.999 and reference audio clean at t = 1 (a fourth timestep row), only the target rows
+stepped. Requests are SGLang's: `task: ref2va`, `conditions: [{type: video|video_audio|image|audio,
+role: reference, uri}]`. The image adds ffmpeg (`Dockerfile`): SGLang probes reference media
+with ffprobe.
 
 ## Known gaps / next steps
 
-1. **ref2va** (image/audio references, lip-sync) is not ported. SGLang-Neuron's MiniMax-H3
-   serves only t2va and fl2va. ref2va needs `transformer_ref/` (not in the S3 mirror), the
-   `ref2va` adapter and the ref2va packed layout (`before_denoise.PikaH3FlexRef2VAPrepareLayoutStep`).
-2. **15 s**: see *Duration ceiling*. The cheapest fix is to stop replicating the text encoder on
-   all 8 CP groups: shard its 50 layers across the CP groups (≈ 0.8 GB/rank instead of 6.5 GB),
-   or keep it on one group and broadcast the embeddings.
-3. **BF16 merge precision**: merging into BF16 weights loses 12–57% of the adapter update by norm
+1. **ref2va image references** (2048-px short edge each, ~7k rows + ~7k vision tokens) and
+   longer references: see the status below.
+2. **BF16 merge precision**: merging into BF16 weights loses 12–57% of the adapter update by norm
    (cosine 0.84–0.999 to the exact update, measured per module on blocks 0/25/49). That error is
    ~0.1% of the weight, the same size as BF16 rounding of the base weights. SGLang's CUDA Pika
    path defaults to unmerged LoRA for this reason. Outputs here look clean (see `results/`).
    An unmerged path would cost ~+10% DiT FLOPs and would lose the fused MLP kernel for `ff.net.2`.
-4. Pika's `tokenizer/` and `processor/` are a transformers-5 repackaging ("behavior unchanged")
+3. Pika's `tokenizer/` and `processor/` are a transformers-5 repackaging ("behavior unchanged")
    that the image's transformers does not read. The tree links MiniMax-H3's instead.

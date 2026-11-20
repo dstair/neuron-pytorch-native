@@ -23,6 +23,9 @@ def main():
     ap.add_argument("--keyframe", default=None, help="fl2va first keyframe (file:// URI)")
     ap.add_argument("--last-keyframe", default=None, help="fl2va last keyframe (file:// URI)")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--ref", action="append", default=[],
+                    help="ref2va reference TYPE=URI (type image|video|audio), in order; repeatable")
+    ap.add_argument("--prompt", default=PROMPT)
     args = ap.parse_args()
 
     t0 = time.perf_counter()
@@ -37,14 +40,18 @@ def main():
                 conditions.append({"type": "image", "uri": args.keyframe, "role": "keyframe", "frame_index": 0})
             if args.last_keyframe:
                 conditions.append({"type": "image", "uri": args.last_keyframe, "role": "keyframe", "frame_index": -1})
+        if args.task == "ref2va":
+            for ref in args.ref:
+                kind, uri = ref.split("=", 1)
+                conditions.append({"type": kind, "uri": uri, "role": "reference"})
         t = time.perf_counter()
         r = gen.generate(
             sampling_params_kwargs=dict(
-                prompt=PROMPT,
+                prompt=args.prompt,
                 seed=args.seed,
                 task=args.task,
                 conditions=conditions,
-                target={"short_edge": 768, "aspect_ratio": "16:9" if not conditions else "auto",
+                target={"short_edge": 768, "aspect_ratio": "auto" if args.task == "fl2va" else "16:9",
                         "duration_seconds": float(dur)},
                 num_inference_steps=int(steps),
                 save_output=True,

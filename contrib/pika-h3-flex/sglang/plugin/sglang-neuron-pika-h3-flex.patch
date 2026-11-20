@@ -1,8 +1,118 @@
 diff --git a/sglang_neuron/diffusion/minimax_h3_pipeline.py b/sglang_neuron/diffusion/minimax_h3_pipeline.py
-index f86b063..97463db 100644
+index f86b063..d4ff932 100644
 --- a/sglang_neuron/diffusion/minimax_h3_pipeline.py
 +++ b/sglang_neuron/diffusion/minimax_h3_pipeline.py
-@@ -252,14 +252,27 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
+@@ -70,15 +70,17 @@ class NeuronMiniMaxH3SamplingParams(MiniMaxH3SamplingParams):
+ 
+     # The floor SGLang's warmup request takes: the model's scheduler needs two steps.
+     min_num_inference_steps: ClassVar[int] = 2
++    # The tasks this pipeline's model serves.
++    neuron_tasks: ClassVar[tuple[str, ...]] = MINIMAX_H3_NEURON_TASKS
+ 
+     # The admission sets the frame count.
+     adjust_frames: bool = False
+ 
+     def _validate(self) -> None:
+         super()._validate()
+-        if self.task is not None and self.task not in MINIMAX_H3_NEURON_TASKS:
++        if self.task is not None and self.task not in self.neuron_tasks:
+             raise ValueError(
+-                f"MiniMax-H3 on Neuron serves the tasks {', '.join(MINIMAX_H3_NEURON_TASKS)}, "
++                f"MiniMax-H3 on Neuron serves the tasks {', '.join(self.neuron_tasks)}, "
+                 f"got {self.task!r}"
+             )
+         if int(self.num_outputs_per_prompt or 1) > 1:
+@@ -166,6 +168,65 @@ def _load_keyframes(sources, localize=lambda source: source) -> list[Image.Image
+     return [None if v is None else Image.frombytes("RGB", *v) for v in value]
+ 
+ 
++# ref2va material chains (SGLang's task profile) and the Pika reference kind each decodes to. A
++# "video" condition carries its own soundtrack, as a video reference does.
++_REFERENCE_KINDS = {
++    "image.reference_preserve": "image",
++    "video.reference_preserve": "video",
++    "video_audio.reference_preserve": "video",
++    "audio": "audio",
++}
++
++
++def _references(batch: Req, plan) -> list:
++    """The plan's ref2va references, decoded, in request order (diffusers ``MiniMaxH3*Reference``).
++
++    Rank 0 localizes each URI and broadcasts the local paths; every rank decodes them itself
++    (PyAV), since every rank encodes the references. A failure raises on every rank."""
++    from sglang_neuron.diffusion.models.minimax_h3.pika_h3_flex_ref2va import load_reference
++
++    materials = sorted(plan.materials, key=lambda material: int(material.condition_index))
++    payload = [None]
++    if not dist.is_initialized() or dist.get_rank() == 0:
++        try:
++            entries = []
++            for material in materials:
++                kind = _REFERENCE_KINDS.get(material.material_chain)
++                if kind is None or material.role != "reference":
++                    raise NotImplementedError(
++                        f"Pika ref2va on Neuron takes reference images, videos and audio, got the "
++                        f"{material.role} {material.condition_type} conditions[{material.condition_index}]"
++                    )
++                path = material_io.minimax_h3_localize_material_uri(
++                    batch,
++                    material.uri,
++                    condition_type=material.condition_type,
++                    condition_index=int(material.condition_index),
++                )
++                entries.append((kind, path, float(material.start_time_seconds or 0.0)))
++            payload = [("ok", entries)]
++        except Exception as e:  # noqa: BLE001 - every rank raises it below
++            payload = [("error", f"{type(e).__name__}: {e}")]
++    if dist.is_initialized() and dist.get_world_size() > 1:
++        dist.broadcast_object_list(payload, src=0, group=get_world_group().cpu_group)
++    status, value = payload[0]
++    if status == "error":
++        raise ValueError(f"Pika ref2va could not localize a reference: {value}")
++    error = None
++    try:
++        references = [load_reference(kind, path, start) for kind, path, start in value]
++    except Exception as e:  # noqa: BLE001
++        error, references = e, None
++    failed = torch.tensor([error is not None], dtype=torch.int32)
++    if dist.is_initialized() and dist.get_world_size() > 1:
++        dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=get_world_group().cpu_group)
++    if error is not None:
++        raise ValueError(f"Pika ref2va could not decode a reference: {error}") from error
++    if failed.item():
++        raise RuntimeError("Pika ref2va could not decode a reference on another rank")
++    return references
++
++
+ def _generator(batch: Req) -> torch.Generator:
+     """A CPU generator seeded with the request's seed: the noise is the same on every host."""
+     generator = batch.generator
+@@ -216,11 +277,20 @@ class NeuronMiniMaxH3Stage(PipelineStage):
+         if plan is None:
+             raise ValueError("MiniMax-H3 needs a request with task, conditions and target")
+         shape = plan.shape
+-        image, last_image = _keyframes(batch, plan)
++        tasks = getattr(self.model, "tasks", MINIMAX_H3_NEURON_TASKS)
++        if plan.task not in tasks:
++            raise ValueError(
++                f"this checkpoint serves {', '.join(tasks)}; got a {plan.task} request (Pika H3 "
++                "Flex's ref2va and t2va/fl2va are separate partitions, served by separate engines)"
++            )
++        inputs = {}
++        if plan.task == "ref2va":
++            inputs["references"] = _references(batch, plan)
++        else:
++            inputs["image"], inputs["last_image"] = _keyframes(batch, plan)
+         video, audio, metrics = self.model.generate(
+             _prompt_of(batch),
+-            image=image,
+-            last_image=last_image,
++            **inputs,
+             height=int(shape["height"]),
+             width=int(shape["width"]),
+             num_frames=int(shape["frame_count"]),
+@@ -252,14 +322,27 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
      # The Neuron model loads its own components from the checkpoint directory.
      _required_config_modules: list[str] = []
  
@@ -33,7 +143,7 @@ index f86b063..97463db 100644
  
          world = dist.get_world_size()
          tp = int(server_args.tp_size or 1)
-@@ -273,18 +286,13 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
+@@ -273,18 +356,13 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
          runtime.initialize_model_groups(
              tensor_parallel_size=tp, context_parallel_size=cp, cfg_parallel_size=1
          )
@@ -54,7 +164,7 @@ index f86b063..97463db 100644
              model.load_weights()
          finally:
              torch.set_default_dtype(previous_dtype)
-@@ -292,7 +300,8 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
+@@ -292,7 +370,8 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
          # Lazy: each graph compiles to a NEFF on its first call.
          model.compile(**compile_kwargs())
          logger.info(
@@ -64,7 +174,7 @@ index f86b063..97463db 100644
              time.perf_counter() - t0,
              tp,
              cp,
-@@ -308,3 +317,83 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
+@@ -308,3 +387,92 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
          self.add_stage(
              NeuronMiniMaxH3Stage(self.modules["neuron_minimax_h3"]), "neuron_minimax_h3_stage"
          )
@@ -91,8 +201,9 @@ index f86b063..97463db 100644
 +@dataclass
 +class NeuronPikaH3FlexSamplingParams(NeuronMiniMaxH3SamplingParams):
 +    """MiniMax-H3 requests on Pika's schedule: 6 steps unless set (3 and 2 subsample the knots),
-+    at the shifts the adapters were trained at."""
++    at the shifts the adapters were trained at. ref2va needs the ref2va partition's checkpoint."""
 +
++    neuron_tasks: ClassVar[tuple[str, ...]] = ("t2va", "fl2va", "ref2va")
 +    num_inference_steps: int = 6
 +
 +    def _validate(self) -> None:
@@ -132,9 +243,17 @@ index f86b063..97463db 100644
 +
 +    def _build_model(self, model_path: str, world: int, server_args):
 +        from sglang_neuron.diffusion.models.minimax_h3.pika_h3_flex import NeuronPikaH3FlexModel
++        from sglang_neuron.diffusion.models.minimax_h3.pika_h3_flex_ref2va import (
++            NeuronPikaH3FlexRef2VAModel,
++            read_partition,
++        )
 +
 +        config = server_args.pipeline_config
-+        return NeuronPikaH3FlexModel(
++        partition = read_partition(model_path)
++        model_cls = {"fl2va": NeuronPikaH3FlexModel, "ref2va": NeuronPikaH3FlexRef2VAModel}.get(partition)
++        if model_cls is None:
++            raise ValueError(f"{model_path} names an unknown Pika partition {partition!r}")
++        return model_cls(
 +            model_path,
 +            adapter_path=getattr(config, "adapter_path", None),
 +            dtype=torch.bfloat16,
@@ -176,12 +295,420 @@ index 69e6fcf..d328c69 100644
 +PIKA_H3_FLEX_CLASS_NAME = "PikaH3FlexModularPipeline"
 +PIKA_H3_FLEX_PIPELINE_NAME = "PikaH3FlexPipeline"
 +PIKA_H3_FLEX_HF_PATHS = ("Pika-Labs/Pika-H3-Flex",)
+diff --git a/sglang_neuron/diffusion/models/minimax_h3/encoders.py b/sglang_neuron/diffusion/models/minimax_h3/encoders.py
+index fdb0b46..cd4d80f 100644
+--- a/sglang_neuron/diffusion/models/minimax_h3/encoders.py
++++ b/sglang_neuron/diffusion/models/minimax_h3/encoders.py
+@@ -553,11 +553,25 @@ class NeuronQwen3VLTextModel(nn.Module):
+     """The vocab-sharded embedding and the first ``num_layers`` Qwen3-VL text blocks, with no
+     final norm."""
+ 
+-    def __init__(self, config, num_layers: int, dtype=torch.bfloat16, tp_group=None):
++    def __init__(
++        self,
++        config,
++        num_layers: int,
++        dtype=torch.bfloat16,
++        tp_group=None,
++        layer_range: tuple[int, int] | None = None,
++    ):
+         super().__init__()
+         tp_size, _ = _tp_size_rank(tp_group)
+         self._tp_size = tp_size
+-        if tp_size > 1:
++        # A pipeline stage holds the blocks in ``layer_range`` (the others are placeholders, so
++        # parameter names keep the checkpoint's block numbers); only the first holds the
++        # embedding.
++        self.layer_range = layer_range or (0, num_layers)
++        self.num_layers = num_layers
++        if self.layer_range[0] > 0:
++            self.embed_tokens = None
++        elif tp_size > 1:
+             self.embed_tokens = VocabDimShardedEmbedding(
+                 config.vocab_size, config.hidden_size, dtype=dtype, tp_group=tp_group
+             )
+@@ -572,6 +586,7 @@ class NeuronQwen3VLTextModel(nn.Module):
+             )
+         else:
+             self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, dtype=dtype)
++        start, end = self.layer_range
+         self.layers = nn.ModuleList(
+             [
+                 NeuronQwen3VLDecoderLayer(
+@@ -584,7 +599,9 @@ class NeuronQwen3VLTextModel(nn.Module):
+                     dtype=dtype,
+                     tp_group=tp_group,
+                 )
+-                for _ in range(num_layers)
++                if start <= index < end
++                else nn.Identity()
++                for index in range(num_layers)
+             ]
+         )
+ 
+@@ -631,18 +648,43 @@ class NeuronQwen3VLTextModel(nn.Module):
+                 rank=torch.zeros_like(rank),
+             )
+ 
+-        residual = None
+-        for layer_idx, layer in enumerate(self.layers):
+-            hidden_states, residual = layer(hidden_states, residual, cos, sin)
++        return self._blocks(hidden_states, None, cos, sin, deepstack)
++
++    def forward_stage(
++        self, hidden_states: torch.Tensor, residual: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
++    ):
++        """A later pipeline stage: its blocks on the previous stage's ``(hidden_states,
++        residual)``."""
++        return self._blocks(hidden_states, residual, cos, sin, None)
++
++    def _blocks(self, hidden_states, residual, cos, sin, deepstack):
++        """This stage's blocks; the last stage returns their sum, the others the
++        ``(hidden_states, residual)`` pair the next stage takes."""
++        start, end = self.layer_range
++        for layer_idx in range(start, end):
++            hidden_states, residual = self.layers[layer_idx](hidden_states, residual, cos, sin)
+             # Deepstack slice i is added after block i. HF's hidden_states[k] is block k - 1's
+             # output before its own deepstack add, so the last block built here gets none.
+             if (
+                 deepstack is not None
+                 and layer_idx < deepstack.shape[0]
+-                and layer_idx < len(self.layers) - 1
++                and layer_idx < self.num_layers - 1
+             ):
+                 hidden_states = hidden_states + deepstack[layer_idx]
+-        return hidden_states + residual
++        if end == self.num_layers:
++            return hidden_states + residual
++        return hidden_states, residual
++
++
++def stage_layer_ranges(num_layers: int, num_stages: int) -> list[tuple[int, int]]:
++    """Each pipeline stage's ``[start, end)`` blocks: as even as possible, the larger stages
++    first, so stage 0 (which also embeds and runs the vision tower) is never the short one: 50
++    over 8 is 7, 7, 6, 6, 6, 6, 6, 6."""
++    if not 0 < num_stages <= num_layers:
++        raise ValueError(f"cannot split {num_layers} blocks into {num_stages} stages")
++    sizes = [num_layers // num_stages + (index < num_layers % num_stages) for index in range(num_stages)]
++    starts = [sum(sizes[:index]) for index in range(num_stages + 1)]
++    return list(zip(starts, starts[1:]))
+ 
+ 
+ class NeuronQwen3VLTextEncoder(nn.Module):
+@@ -661,13 +703,25 @@ class NeuronQwen3VLTextEncoder(nn.Module):
+     get_rope_index = Qwen3VLModel.get_rope_index
+     get_vision_position_ids = Qwen3VLModel.get_vision_position_ids
+ 
+-    def __init__(self, model_path: str, dtype: torch.dtype = torch.bfloat16, tp_group=None):
++    def __init__(
++        self, model_path: str, dtype: torch.dtype = torch.bfloat16, tp_group=None, stage_group=None
++    ):
++        """``stage_group`` (a ``GroupCoordinator``, e.g. the CP group): split the blocks into one
++        pipeline stage per member instead of holding all of them on every rank. Each member's TP
++        group runs its stage, hands ``(hidden_states, residual)`` to the next member over the
++        group's Gloo twin, and the last stage's output is broadcast back over it: every rank keeps
++        1/``stage_group.world_size`` of the conditioner (and only stage 0 the embedding and the
++        vision tower) for one host round trip per stage."""
+         super().__init__()
+         self._compiled = None
+         self._compiled_visual = None
+         self._dtype = dtype
+         self._tp_group = tp_group
+         self._tp_size, self._tp_rank = _tp_size_rank(tp_group)
++        self._stage_group = stage_group if stage_group is not None and stage_group.world_size > 1 else None
++        num_stages = 1 if self._stage_group is None else self._stage_group.world_size
++        self._stage = 0 if self._stage_group is None else self._stage_group.rank_in_group
++        self._layer_range = stage_layer_ranges(self.num_conditioning_layers, num_stages)[self._stage]
+ 
+         self.config = Qwen3VLConfig.from_pretrained(model_path, subfolder="text_encoder")
+         tc = self.config.text_config
+@@ -679,11 +733,24 @@ class NeuronQwen3VLTextEncoder(nn.Module):
+                 "truncated to exactly that depth is post-norm."
+             )
+         # FP32 vision tower; its rows round to BF16 once, where the text blocks take them.
+-        self.visual = NeuronQwen3VLVisionModel(
+-            self.config.vision_config, dtype=torch.float32, tp_group=tp_group
+-        )
++        self.visual = None
++        if self._stage == 0:
++            self.visual = NeuronQwen3VLVisionModel(
++                self.config.vision_config, dtype=torch.float32, tp_group=tp_group
++            )
++        if self._stage_group is not None and self._layer_range[1] - self._layer_range[0] <= len(
++            self.config.vision_config.deepstack_visual_indexes
++        ):
++            raise ValueError(
++                f"pipeline stage 0 holds blocks {self._layer_range}, fewer than the deepstack "
++                "injections it must apply"
++            )
+         self.language_model = NeuronQwen3VLTextModel(
+-            tc, self.num_conditioning_layers, dtype=dtype, tp_group=tp_group
++            tc,
++            self.num_conditioning_layers,
++            dtype=dtype,
++            tp_group=tp_group,
++            layer_range=self._layer_range,
+         )
+ 
+     def load_weights(self, model_path: str):
+@@ -708,20 +775,38 @@ class NeuronQwen3VLTextEncoder(nn.Module):
+     def _encode_keyframes(self, pixel_values, image_grid_thw, image_positions, device):
+         """Run the vision tower once per keyframe; returns their output rows in order and the
+         rows' sequence positions, ``image_positions`` (the ``<|image_pad|>`` rows)."""
+-        num_patches = image_grid_thw.prod(-1).tolist()
++        blocks = list(zip(pixel_values.split(image_grid_thw.prod(-1).tolist()), image_grid_thw))
++        return self._encode_vision_blocks(blocks, image_positions, device, "keyframes")
++
++    @staticmethod
++    def _video_blocks(pixel_values_videos, video_grid_thw) -> list[tuple[torch.Tensor, torch.Tensor]]:
++        """Each video's temporal blocks as ``(patches, (1, h, w))``, videos in order.
++
++        The processor flattens a video's patches t-major, and Qwen3-VL attends every temporal
++        block on its own (one ``cu_seqlens`` segment per block) with the same position taps and
++        rotary, so a block is exactly a one-frame grid."""
++        blocks = []
++        for pixels, grid in zip(pixel_values_videos.split(video_grid_thw.prod(-1).tolist()), video_grid_thw):
++            t, h, w = (int(x) for x in grid)
++            block_grid = torch.tensor([1, h, w], dtype=grid.dtype)
++            blocks += [(block, block_grid) for block in pixels.split(h * w)]
++        return blocks
++
++    def _encode_vision_blocks(self, blocks, positions, device, label: str):
++        """Run the vision tower once per block (``(patches, (1, h, w))``, presentation order);
++        returns their output rows joined and the rows' sequence positions, ``positions``."""
+         merge = self.config.vision_config.spatial_merge_size**2
+-        num_rows = [n // merge for n in num_patches]
+-        # Each keyframe's <|image_pad|> run, in presentation order.
+-        breaks = (image_positions.diff() > 1).nonzero().flatten() + 1
+-        run_lengths = [len(run) for run in image_positions.tensor_split(breaks)]
++        num_rows = [int(grid.prod()) // merge for _, grid in blocks]
++        breaks = (positions.diff() > 1).nonzero().flatten() + 1
++        run_lengths = [len(run) for run in positions.tensor_split(breaks)]
+         if run_lengths != num_rows:
+             raise ValueError(
+-                f"input_ids has <|image_pad|> runs of {run_lengths} tokens but the keyframes "
++                f"input_ids has vision pad runs of {run_lengths} tokens but the {label} "
+                 f"merge to {num_rows}"
+             )
+         fn = self._compiled_visual if self._compiled_visual is not None else self.visual
+         outputs = []
+-        for pixels, grid in zip(pixel_values.split(num_patches), image_grid_thw):
++        for pixels, grid in blocks:
+             inputs = vision_inputs(pixels.float(), grid[None], self.config.vision_config)
+             outputs.append(fn(*(x.to(device) for x in inputs)))
+         # Joined on the host, where this encoder builds its graphs' inputs.
+@@ -731,7 +816,7 @@ class NeuronQwen3VLTextEncoder(nn.Module):
+             else torch.cat([out.cpu() for out in outputs], dim=1).to(device)
+         )
+         # Cast on the host: a host-to-device copy cannot cast.
+-        return encoder_embeds, image_positions[None].to(torch.int32).to(device)
++        return encoder_embeds, positions[None].to(torch.int32).to(device)
+ 
+     def compile(self, *args, **kwargs):
+         """Compile the text and vision graphs, lazily: text-only use never builds the vision one.
+@@ -741,8 +826,11 @@ class NeuronQwen3VLTextEncoder(nn.Module):
+         kwargs.setdefault("dynamic", False)
+         # Bound methods, not the modules: a compiled module assigned here would register as a
+         # submodule and duplicate its weights in state_dict.
+-        self._compiled = torch.compile(self.language_model.forward, *args, **kwargs)
+-        self._compiled_visual = torch.compile(self.visual.forward, *args, **kwargs)
++        if self._stage == 0:
++            self._compiled = torch.compile(self.language_model.forward, *args, **kwargs)
++            self._compiled_visual = torch.compile(self.visual.forward, *args, **kwargs)
++        else:
++            self._compiled = torch.compile(self.language_model.forward_stage, *args, **kwargs)
+ 
+     def forward(
+         self,
+@@ -750,6 +838,8 @@ class NeuronQwen3VLTextEncoder(nn.Module):
+         attention_mask: torch.Tensor,
+         pixel_values: torch.Tensor | None = None,
+         image_grid_thw: torch.Tensor | None = None,
++        pixel_values_videos: torch.Tensor | None = None,
++        video_grid_thw: torch.Tensor | None = None,
+     ) -> _TextEncoderOutput:
+         """Encode a ``[1, bucket]`` presentation, right-padded to a multiple of
+         ``MINIMAX_H3_TEXT_SEQ_BUCKET``; returns ``[1, T, hidden]`` for its T real tokens.
+@@ -778,32 +868,96 @@ class NeuronQwen3VLTextEncoder(nn.Module):
+         if not attention_mask[0, :T].all():
+             raise ValueError("input_ids must be right-padded")
+         device = next(self.parameters()).device
+-        if (input_ids == self.config.video_token_id).any():
+-            raise NotImplementedError("video vision blocks are not supported")
+         image_rows = input_ids[0] == self.config.image_token_id
++        video_rows = input_ids[0] == self.config.video_token_id
+ 
+-        # Before get_rope_index, which assumes the vision inputs match the image rows.
++        # Before get_rope_index, which assumes the vision inputs match the vision rows.
+         vision = ()
++        if self._stage == 0 and video_rows.any():
++            if pixel_values_videos is None or video_grid_thw is None:
++                raise ValueError(
++                    "input_ids has <|video_pad|> tokens but no pixel_values_videos / video_grid_thw"
++                )
++            video_grid_thw = video_grid_thw.cpu()
+         if image_rows.any():
+             if pixel_values is None or image_grid_thw is None:
+                 raise ValueError(
+                     "input_ids has <|image_pad|> tokens but no pixel_values / image_grid_thw"
+                 )
+             image_grid_thw = image_grid_thw.cpu()
++        if self._stage == 0 and video_rows.any():
++            # Images and video blocks interleave in the presentation: each pad run takes the
++            # next block of its own modality, as Qwen3-VL fills them.
++            queues = {
++                True: iter(self._video_blocks(pixel_values_videos.cpu(), video_grid_thw)),
++                False: iter(
++                    list(zip(pixel_values.cpu().split(image_grid_thw.prod(-1).tolist()), image_grid_thw))
++                    if image_rows.any()
++                    else []
++                ),
++            }
++            positions = (image_rows | video_rows).nonzero().flatten()
++            breaks = (positions.diff() > 1).nonzero().flatten() + 1
++            blocks = [next(queues[bool(video_rows[run[0]])]) for run in positions.tensor_split(breaks)]
++            vision = self._encode_vision_blocks(blocks, positions, device, "vision blocks")
++        elif self._stage == 0 and image_rows.any():
+             vision = self._encode_keyframes(
+                 pixel_values.cpu(), image_grid_thw, image_rows.nonzero().flatten(), device
+             )
+ 
++        # Qwen3-VL's modality types: text 0, image 1, video 2.
++        mm_token_type_ids = image_rows.long() + 2 * video_rows.long()
+         position_ids, _ = self.get_rope_index(
+-            input_ids, image_rows[None].long(), image_grid_thw=image_grid_thw
++            input_ids,
++            mm_token_type_ids[None],
++            image_grid_thw=image_grid_thw if image_rows.any() else None,
++            video_grid_thw=video_grid_thw if video_rows.any() else None,
+         )
+         cos, sin = Qwen3VLTextRotaryEmbedding(self.config.text_config)(
+             torch.empty(0, dtype=self._dtype), position_ids
+         )
+ 
+         rank = torch.tensor([self._tp_rank], dtype=torch.long, device=device)
+-        fn = self._compiled if self._compiled is not None else self.language_model
+-        hidden_states = fn(
+-            input_ids[0].to(device), cos[0].to(device), sin[0].to(device), rank, *vision
+-        )
+-        return _TextEncoderOutput(hidden_states[None, :T])
++        cos, sin = cos[0].to(device), sin[0].to(device)
++        if self._stage_group is None:
++            fn = self._compiled if self._compiled is not None else self.language_model
++            hidden_states = fn(input_ids[0].to(device), cos, sin, rank, *vision)
++            return _TextEncoderOutput(hidden_states[None, :T])
++        return _TextEncoderOutput(self._run_stages(input_ids[0], cos, sin, rank, vision, device)[None, :T])
++
++    def _run_stages(self, input_ids, cos, sin, rank, vision, device) -> torch.Tensor:
++        """The pipeline over ``stage_group``: stage 0 embeds and runs its blocks, each later stage
++        receives ``(hidden_states, residual)`` from the one before, and the last broadcasts the
++        output. Hand-offs are host tensors over the group's Gloo twin, which carries no 16-bit
++        types: the BF16 bytes travel as int32 pairs."""
++        group = self._stage_group
++        cpu_group, ranks = group.cpu_group, group.ranks
++        stage, last = self._stage, group.world_size - 1
++        hidden = self.config.text_config.hidden_size
++        wire_shape = (input_ids.shape[0], hidden * self._dtype.itemsize // 4)
++        fn_default = self.language_model.forward if stage == 0 else self.language_model.forward_stage
++        fn = self._compiled if self._compiled is not None else fn_default
++
++        def to_wire(tensor):
++            return tensor.cpu().contiguous().view(torch.int32)
++
++        def from_wire(buffer):
++            return buffer.view(self._dtype).to(device)
++
++        if stage == 0:
++            out = fn(input_ids.to(device), cos, sin, rank, *vision)
++        else:
++            received = []
++            for _ in range(2):
++                buffer = torch.empty(wire_shape, dtype=torch.int32)
++                dist.recv(buffer, src=ranks[stage - 1], group=cpu_group)
++                received.append(from_wire(buffer))
++            out = fn(*received, cos, sin)
++        if stage < last:
++            for tensor in out:
++                dist.send(to_wire(tensor), dst=ranks[stage + 1], group=cpu_group)
++            result = torch.empty(wire_shape, dtype=torch.int32)
++        else:
++            result = to_wire(out)
++        dist.broadcast(result, src=ranks[last], group=cpu_group)
++        return from_wire(result)
+diff --git a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
+index f058909..4a0b717 100644
+--- a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
++++ b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
+@@ -62,6 +62,10 @@ logger = logging.getLogger(__name__)
+ # Largest score bound ``sqrt(head_dim) * max|g_q| * max|g_k|`` the ring kernel's const max
+ # tolerates. Blocks whose QK-norm gains exceed it (H3's 45, 48 and 49) attend over gathered K/V.
+ _RING_MAX_SCORE_NATS = 255.0
++# Longest per-rank sequence the ring kernel is run at. On trn2 TP8 x CP8 it returns non-finite
++# output at a 15 s request's ~13.6k rows a rank (and is exact at 10 s's ~9.8k); the gathered-K/V
++# path is exact at both. Past this the blocks attend over gathered K/V.
++_RING_MAX_LOCAL_ROWS = 10240
+ 
+ _FP32_MODULES = frozenset(DiffusersMiniMaxH3Transformer3DModel._keep_in_fp32_modules)
+ 
+@@ -231,8 +235,9 @@ class MiniMaxH3Attention(nn.Module):
+             q = _apply_rotary_emb(q, cos, sin)
+             k = _apply_rotary_emb(k, cos, sin)
+ 
+-        # Both paths return d-major [B, N, D, S], the layout o_proj takes.
+-        if self.ring_bound_holds:
++        # Both paths return d-major [B, N, D, S], the layout o_proj takes. The row count is static
++        # per graph, so this picks one path per compiled shape.
++        if self.ring_bound_holds and k.shape[1] <= _RING_MAX_LOCAL_ROWS:
+             attn = cp_ring_self_attention(
+                 q,
+                 k,
+diff --git a/sglang_neuron/diffusion/models/minimax_h3/neuron_minimax_h3.py b/sglang_neuron/diffusion/models/minimax_h3/neuron_minimax_h3.py
+index d36c616..dd5a7e8 100644
+--- a/sglang_neuron/diffusion/models/minimax_h3/neuron_minimax_h3.py
++++ b/sglang_neuron/diffusion/models/minimax_h3/neuron_minimax_h3.py
+@@ -56,7 +56,11 @@ from sglang_neuron.diffusion.models.minimax_h3.encoders import (
+     NeuronQwen3VLTextEncoder,
+ )
+ from sglang_neuron.diffusion.distributed.autoencoders.vae_executor import new_vae_parallel_groups
+-from sglang_neuron.diffusion.distributed.groups import get_tp_group, get_world_group
++from sglang_neuron.diffusion.distributed.groups import (
++    get_cp_group,
++    get_tp_group,
++    get_world_group,
++)
+ from sglang_neuron.diffusion.models.minimax_h3.minimax_h3_transformer import (
+     MiniMaxH3Transformer3DModel,
+ )
+@@ -213,6 +217,11 @@ class NeuronMiniMaxH3Model(nn.Module):
+     1..``MAX_AUDIO_WINDOWS``. Every rank calls ``generate`` in lockstep.
+     """
+ 
++    # Split the conditioner's blocks into one pipeline stage per CP rank rather than holding all
++    # of them on every rank (``NeuronQwen3VLTextEncoder``'s ``stage_group``): 6.5 GB less per
++    # rank at TP8 x CP8, which the DiT needs past 10 s.
++    text_encoder_stages = False
++
+     def __init__(
+         self,
+         model_path: str,
+@@ -242,7 +251,10 @@ class NeuronMiniMaxH3Model(nn.Module):
+         self._resize_keyframes = MiniMaxH3ModularPipeline(blocks=MiniMaxH3ResizeStep())
+         # The TP group, not WORLD: the vision tower's 16 heads cannot split over tp * cp ranks.
+         self.text_encoder = NeuronQwen3VLTextEncoder(
+-            model_path=model, dtype=self.dtype, tp_group=get_tp_group().device_group
++            model_path=model,
++            dtype=self.dtype,
++            tp_group=get_tp_group().device_group,
++            stage_group=get_cp_group() if self.text_encoder_stages else None,
+         )
+ 
+         cfg = DiffusersMiniMaxH3Transformer3DModel.load_config(
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py
 new file mode 100644
-index 0000000..7c7bc38
+index 0000000..1f04551
 --- /dev/null
 +++ b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py
-@@ -0,0 +1,390 @@
+@@ -0,0 +1,498 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Pika H3 Flex (``Pika-Labs/Pika-H3-Flex``) t2va and fl2va on Neuron.
 +
@@ -294,19 +821,22 @@ index 0000000..7c7bc38
 +    audio_noise,
 +    condition_rows,
 +    dtype,
++    audio_condition_rows=None,
 +):
 +    """The re-noising step (``MiniMaxH3Scheduler.step`` with ``stochastic_sampling``, float32) for
 +    both schedules, and the DiT's next ``hidden_states`` and ``audio_hidden_states`` in ``dtype``.
 +
 +    ``sigmas`` is ``[2, 2]``: each schedule's ``(sigma, sigma_next)``. The conditioning rows (None
-+    without keyframes) lead ``noise_pred`` and are never stepped.
++    without keyframes or references) lead ``noise_pred``, and ref2va's reference audio rows lead
++    ``audio_noise_pred``; neither is ever stepped.
 +    """
 +    num_condition = 0 if condition_rows is None else condition_rows.shape[0]
++    num_audio_condition = 0 if audio_condition_rows is None else audio_condition_rows.shape[0]
 +    stepped = []
 +    for index, (sample, velocity, noise) in enumerate(
 +        (
 +            (video_rows, noise_pred[0, num_condition:], video_noise),
-+            (audio_rows, audio_noise_pred[0], audio_noise),
++            (audio_rows, audio_noise_pred[0, num_audio_condition:], audio_noise),
 +        )
 +    ):
 +        sigma, sigma_next = sigmas[index].unbind()
@@ -316,7 +846,10 @@ index 0000000..7c7bc38
 +    hidden_states = video_rows.to(dtype)
 +    if condition_rows is not None:
 +        hidden_states = torch.cat([condition_rows, hidden_states])
-+    return video_rows, audio_rows, hidden_states[None], audio_rows[None].to(dtype)
++    audio_hidden_states = audio_rows.to(dtype)
++    if audio_condition_rows is not None:
++        audio_hidden_states = torch.cat([audio_condition_rows, audio_hidden_states])
++    return video_rows, audio_rows, hidden_states[None], audio_hidden_states[None]
 +
 +
 +def _add_(param: torch.Tensor, delta: torch.Tensor) -> None:
@@ -412,6 +945,13 @@ index 0000000..7c7bc38
 +    and ``fl2va/adapter.safetensors`` (``tools/pika_h3_flex_tree.py`` links one).
 +    """
 +
++    # The conditioner as one pipeline stage per CP rank: what lets a 15 s request's DiT load.
++    text_encoder_stages = True
++    # Past this many generated latent rows a rank (10 s fits without), the DiT's weights wait on
++    # the host while the request decodes: a 15 s DiT NEFF keeps ~8 GB of spill rings resident on
++    # every HBM, which leaves the decodes ~0.2 GB.
++    park_transformer_above_rows = 80_000
++
 +    def __init__(self, model_path: str, *, adapter_path: str | None = None, **kwargs):
 +        super().__init__(model_path, **kwargs)
 +        self.adapter_path = adapter_path or os.path.join(model_path, PIKA_FL2VA_ADAPTER)
@@ -443,6 +983,9 @@ index 0000000..7c7bc38
 +        self._renoise_update = renoise_update
 +        # The request's generator, for the per-step noise (set by generate).
 +        self._generator: torch.Generator | None = None
++        # The DiT's weights on the host while parked (``_park_transformer``).
++        self._transformer_host: dict | None = None
++        self._transformer_parked = False
 +
 +    def load_weights(self):
 +        super().load_weights()
@@ -482,6 +1025,64 @@ index 0000000..7c7bc38
 +        metrics["task"] = f"pika {metrics['task']}"
 +        return video, audio, metrics
 +
++    def _park_transformer(self) -> None:
++        """Point the DiT's parameters at host copies (made once, kept) and free their device
++        memory. The parameter objects, shapes and dtypes stay, so the compiled graph's inputs
++        keep their identity; ``_unpark_transformer`` puts them back on the device first."""
++        if self._transformer_parked:
++            return
++        if self._transformer_host is None:
++            self._transformer_host = {
++                name: param.data.cpu() for name, param in self.transformer.named_parameters()
++            }
++        for name, param in self.transformer.named_parameters():
++            param.data = self._transformer_host[name]
++        self._transformer_parked = True
++        torch.neuron.empty_cache()
++
++    def _unpark_transformer(self) -> None:
++        if not self._transformer_parked:
++            return
++        for name, param in self.transformer.named_parameters():
++            param.data = self._transformer_host[name].to(self.device)
++        self._transformer_parked = False
++
++    def _pika_block_modulations(self, timesteps: list[torch.Tensor]) -> list[tuple[torch.Tensor, ...]]:
++        """Every step's ``block_modulations`` for ``timesteps``, cached per schedule (by value: the
++        row classes vary with the request's conditioning). Only the last schedule is kept."""
++        key = ("pika", tuple(tuple(t.cpu().tolist()) for t in timesteps))
++        if self._adaln_cache is not None and self._adaln_cache[0] == key:
++            return self._adaln_cache[1]
++        self._adaln_cache = None
++        tables = [self.block_modulations(timestep) for timestep in timesteps]
++        self._adaln_cache = (key, tables)
++        return tables
++
++    @staticmethod
++    def _debug_finite(step, noise_pred, audio_noise_pred, hidden_states, audio_hidden_states):
++        """PIKA_DEBUG_FINITE=1: where a step's DiT inputs and outputs stop being finite (rank 0;
++        synchronizes every step)."""
++        for name, tensor in (
++            ("hidden_in", hidden_states),
++            ("audio_in", audio_hidden_states),
++            ("noise_pred", noise_pred),
++            ("audio_noise_pred", audio_noise_pred),
++        ):
++            host = tensor.float().cpu()[0]
++            bad = (~torch.isfinite(host)).any(-1).nonzero().flatten()
++            if bad.numel():
++                hist = torch.bincount(bad * 16 // host.shape[0], minlength=16).tolist()
++                logger.warning(
++                    "PIKA_DEBUG_FINITE step %d %s %s: %d/%d rows non-finite, first %d last %d, by "
++                    "sixteenth %s",
++                    step, name, tuple(host.shape), bad.numel(), host.shape[0], int(bad[0]), int(bad[-1]), hist,
++                )
++            else:
++                logger.warning(
++                    "PIKA_DEBUG_FINITE step %d %s %s: finite, absmax %.3g", step, name, tuple(host.shape),
++                    float(host.abs().max()),
++                )
++
 +    def denoise(self, prompt_embeds, layout, video_rows, audio_rows, num_steps, marks=None):
 +        """Pika's re-noising loop, one compiled DiT forward and one compiled update per step.
 +
@@ -489,9 +1090,17 @@ index 0000000..7c7bc38
 +        order (each step's video rows, then its audio rows), before the loop, so the host still
 +        queues the steps without waiting on them; each step's noise is copied as it is queued.
 +        """
-+        position_ids, token_tags, video_indices, audio_indices, text_indices, num_condition, _ = (
-+            layout
-+        )
++        (
++            position_ids,
++            token_tags,
++            video_indices,
++            audio_indices,
++            text_indices,
++            num_condition,
++            num_audio_condition,
++        ) = layout
++        num_audio_condition = int(num_audio_condition or 0)
++        self._unpark_transformer()
 +        sigmas = [knot / 1000.0 for knot in pika_knots(num_steps)]
 +        self.scheduler.set_timesteps(sigmas=sigmas)
 +        self.audio_scheduler.set_timesteps(sigmas=sigmas)
@@ -499,8 +1108,13 @@ index 0000000..7c7bc38
 +
 +        from diffusers.modular_pipelines.minimax_h3.modular_pipeline import MINIMAX_H3_AUDIO_TAG
 +
++        # One timestep entry per row class: generated video (and text) 0, generated audio 1, the
++        # visual conditioning 2 (``max(t, keyframe_noise_aug)``) and ref2va's reference audio
++        # (clean, ``t = 1``) last.
 +        timestep_indices = (token_tags == MINIMAX_H3_AUDIO_TAG).long()
 +        timestep_indices[video_indices[:num_condition]] = 2
++        if num_audio_condition:
++            timestep_indices[audio_indices[:num_audio_condition]] = 2 + int(num_condition > 0)
 +        dit_inputs = {
 +            "encoder_hidden_states": prompt_embeds.to(self.dtype).to(self.device),
 +            "timestep_indices": timestep_indices.to(self.device),
@@ -511,25 +1125,31 @@ index 0000000..7c7bc38
 +            "text_indices": text_indices.to(self.device),
 +        }
 +        timesteps = self._step_timesteps(num_condition > 0)
++        if num_audio_condition:
++            timesteps = [torch.cat([t, torch.ones_like(t[:1])]) for t in timesteps]
 +        cached = None
 +        if self.transformer.config.adaln_cache:
-+            cached = self._cached_block_modulations(num_condition > 0, timesteps)
++            cached = self._pika_block_modulations(timesteps)
 +
 +        generated_shape = (video_rows.shape[0] - num_condition, video_rows.shape[1])
++        generated_audio_shape = (audio_rows.shape[0] - num_audio_condition, audio_rows.shape[1])
 +        generator = self._generator
 +        noise = []
 +        for _ in range(num_evals):
 +            video_noise = torch.randn(generated_shape, generator=generator, dtype=torch.float32)
-+            audio_noise = torch.randn(audio_rows.shape, generator=generator, dtype=torch.float32)
++            audio_noise = torch.randn(generated_audio_shape, generator=generator, dtype=torch.float32)
 +            noise.append((video_noise, audio_noise))
 +
 +        condition_rows = None
 +        if num_condition:
 +            condition_rows = video_rows[:num_condition].to(self.dtype).to(self.device)
++        audio_condition_rows = None
++        if num_audio_condition:
++            audio_condition_rows = audio_rows[:num_audio_condition].to(self.dtype).to(self.device)
 +        hidden_states = video_rows.to(self.dtype)[None].to(self.device)
 +        audio_hidden_states = audio_rows[None].to(self.dtype).to(self.device)
 +        video_rows = video_rows[num_condition:].to(self.device)
-+        audio_rows = audio_rows.to(self.device)
++        audio_rows = audio_rows[num_audio_condition:].to(self.device)
 +        step_sigmas = torch.stack(
 +            [
 +                torch.stack([self.scheduler.sigmas[:-1], self.scheduler.sigmas[1:]], dim=-1),
@@ -555,6 +1175,8 @@ index 0000000..7c7bc38
 +                return_dict=False,
 +                **dit_inputs,
 +            )
++            if os.environ.get("PIKA_DEBUG_FINITE") == "1" and self.is_output_rank:
++                self._debug_finite(index, noise_pred, audio_noise_pred, hidden_states, audio_hidden_states)
 +            # The last step's sigma_next is 0, so its noise only has to be finite: reuse the
 +            # previous step's device copy rather than copying one more.
 +            if device_noise is None or index < num_evals - 1:
@@ -568,10 +1190,613 @@ index 0000000..7c7bc38
 +                *device_noise,
 +                condition_rows,
 +                self.dtype,
++                audio_condition_rows,
 +            )
 +            step_marks.append(marks.mark())
 +        video_rows, audio_rows = video_rows.cpu(), audio_rows.cpu()
++        # The decodes that follow need the device memory the DiT's activations were cached in
++        # (a 15 s decode does not fit beside them).
++        del hidden_states, audio_hidden_states, noise_pred, audio_noise_pred, device_noise, dit_inputs
++        torch.neuron.empty_cache()
++        if video_rows.shape[0] > self.park_transformer_above_rows:
++            self._park_transformer()
++        if self.is_output_rank:
++            logger.info(
++                "Pika denoise done: device allocated/reserved %.2f/%.2f GB",
++                torch.neuron.memory_allocated() / 2**30,
++                torch.neuron.memory_reserved() / 2**30,
++            )
 +        return video_rows, audio_rows, step_marks
+diff --git a/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex_ref2va.py b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex_ref2va.py
+new file mode 100644
+index 0000000..c4dc46d
+--- /dev/null
++++ b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex_ref2va.py
+@@ -0,0 +1,584 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Pika H3 Flex ref2va (multimodal references to video + audio) on Neuron.
++
++The ``ref2va`` partition: ``transformer_ref/`` with ``ref2va/adapter.safetensors`` merged, on
++Pika's six-step re-noising schedule (``NeuronPikaH3FlexModel``). A request conditions on image,
++video (with its soundtrack) and audio references, in order. Following diffusers'
++``PikaH3FlexBlocks`` ``ref2va`` workflow:
++
++- **Normalize** (host, every rank): a video onto 24 fps, truncated to the generated frame count,
++  on the canvas its own aspect ratio resolves to at the target's tier; an image at the tier's
++  reference short edge (2048 at 768p); a soundtrack resampled to 32 kHz (torchaudio's sinc
++  resampler, reimplemented: torchaudio is not in the image), then truncated to the generated
++  duration.
++- **Present** (Qwen3-VL): ``"<Picture i>: "`` + vision block per image, ``"<Audio j>: "`` per
++  soundtrack (before its video), ``"<Video k>: "`` + one ``"<t seconds>"``-labelled vision block
++  per merged frame pair at 2 fps per video, then the prompt.
++- **Encode**: images and videos through the video VAE (videos in 17-frame clips, each clip copied
++  to the device on its own), the posterior sampled under seed 42 and rounded to float16, no
++  bfloat16 rounding (``fp32_conditioning_v1``); soundtracks through the audio VAE's encoder on
++  rank 0's host (the Neuron audio VAE is decoder-only), the posterior mean.
++- **Pack**: ``[text | references | target audio | target video]``; visual references noised to
++  ``t = 0.999`` and held there, reference audio clean at ``t = 1``; only the target rows step.
++
++The host-side pieces are diffusers' MiniMax-H3 ref2va functions, which match Pika's copies.
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++import math
++import os
++import statistics
++import time
++
++import numpy as np
++import torch
++import torch.distributed as dist
++import torch.nn.functional as F
++from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
++from diffusers.modular_pipelines.minimax_h3.before_denoise import (
++    MiniMaxH3Ref2VAPrepareLayoutStep,
++    patchify_video_latents,
++)
++from diffusers.modular_pipelines.minimax_h3.before_encoder import MiniMaxH3Ref2VASetupStep
++from diffusers.modular_pipelines.minimax_h3.encoders import MiniMaxH3Ref2VATextEncoderStep
++from diffusers.modular_pipelines.minimax_h3.modular_pipeline import (
++    MINIMAX_H3_AUDIO_CHANNELS,
++    MINIMAX_H3_AUDIO_TAG,
++    MINIMAX_H3_FPS,
++    MINIMAX_H3_TEXT_TAG,
++    MINIMAX_H3_VIDEO_TAG,
++    audio_latent_num_frames,
++    video_latent_num_frames,
++)
++from diffusers.modular_pipelines.minimax_h3.references import (
++    MiniMaxH3AudioReference,
++    MiniMaxH3ImageReference,
++    MiniMaxH3VideoReference,
++)
++from diffusers.utils.torch_utils import randn_tensor
++from PIL import Image
++
++from sglang_neuron.diffusion.distributed.groups import get_world_group
++from sglang_neuron.diffusion.models.minimax_h3.encoders import MINIMAX_H3_TEXT_SEQ_BUCKET
++from sglang_neuron.diffusion.models.minimax_h3.neuron_minimax_h3 import (
++    PIXEL_MEAN,
++    PIXEL_STD,
++    VAE_FRAMES_PER_CHUNK,
++    VAE_LATENTS_PER_CHUNK,
++    VAE_SPATIAL_COMPRESSION,
++    encode_keyframe_condition,
++)
++from sglang_neuron.diffusion.models.minimax_h3.pika_h3_flex import (
++    PIKA_DEFAULT_STEPS,
++    NeuronPikaH3FlexModel,
++    pika_knots,
++)
++from sglang_neuron.diffusion.stage_timing import StageMarks
++
++logger = logging.getLogger(__name__)
++
++PIKA_REF2VA_ADAPTER = os.path.join("ref2va", "adapter.safetensors")
++# The rate the conditioner reads a reference video at.
++PIKA_VIDEO_SAMPLE_FPS = 2.0
++# Pika's resolution tiers (``PIKA_H3_FLEX_TIER_RULES``): (short edge, max pixels, reference image
++# short edge). A reference is conditioned at the tier the *generated* canvas falls in.
++PIKA_TIERS = (
++    (480, 832 * 480, 1024),
++    (544, 960 * 544, 1024),
++    (768, 1344 * 768, 2048),
++    (1088, 1920 * 1088, 2048),
++    (1440, 2560 * 1440, 2048),
++    (2176, 3840 * 2176, 2048),
++)
++# The released package's request bounds.
++PIKA_MAX_IMAGES, PIKA_MAX_VIDEOS, PIKA_MAX_AUDIOS, PIKA_MAX_REFERENCES = 9, 3, 3, 12
++PIKA_MIN_REFERENCE_S, PIKA_MAX_REFERENCE_S = 2.0, 15.0
++CANVAS_MULTIPLE = 32
++AUDIO_SAMPLE_RATE = 32000
++
++
++def pika_tier(height: int, width: int) -> tuple[int, int, int]:
++    """``resolve_tier_rule``: the smallest tier whose short edge covers the canvas', else the
++    largest."""
++    short_edge = min(height, width)
++    for tier in PIKA_TIERS:
++        if tier[0] >= short_edge:
++            return tier
++    return PIKA_TIERS[-1]
++
++
++def sinc_resample(waveform: torch.Tensor, orig_freq: int, new_freq: int) -> torch.Tensor:
++    """``torchaudio.transforms.Resample(orig_freq, new_freq)(waveform)`` (``sinc_interp_hann``,
++    lowpass width 6, rolloff 0.99, kernel built in float64 and applied in float32)."""
++    if orig_freq == new_freq:
++        return waveform
++    lowpass_filter_width, rolloff = 6, 0.99
++    gcd = math.gcd(int(orig_freq), int(new_freq))
++    orig, new = int(orig_freq) // gcd, int(new_freq) // gcd
++    base_freq = min(orig, new) * rolloff
++    width = math.ceil(lowpass_filter_width * orig / base_freq)
++    idx = torch.arange(-width, width + orig, dtype=torch.float64)[None, None] / orig
++    # torchaudio builds this one in the default float32, then promotes it with ``idx``.
++    t = torch.arange(0, -new, -1, dtype=torch.float32)[:, None, None] / new + idx
++    t *= base_freq
++    t = t.clamp_(-lowpass_filter_width, lowpass_filter_width)
++    window = torch.cos(t * math.pi / lowpass_filter_width / 2) ** 2
++    t *= math.pi
++    scale = base_freq / orig
++    kernels = torch.where(t == 0, torch.tensor(1.0).to(t), t.sin() / t)
++    kernels *= window * scale
++    kernels = kernels.to(torch.float32)
++
++    shape = waveform.shape
++    waveform = waveform.reshape(-1, shape[-1]).to(torch.float32)
++    num_wavs, length = waveform.shape
++    waveform = F.pad(waveform, (width, width + orig))
++    resampled = F.conv1d(waveform[:, None], kernels, stride=orig)
++    resampled = resampled.transpose(1, 2).reshape(num_wavs, -1)
++    target_length = int(math.ceil(new * length / orig))
++    return resampled[..., :target_length].reshape(*shape[:-1], -1)
++
++
++def normalize_soundtrack(waveform, sample_rate: int, max_samples: int) -> torch.Tensor:
++    """Pika's ``_normalize_audio_condition``: stereo float32, resampled to 32 kHz, then truncated
++    to ``max_samples`` (the generated duration) at 32 kHz."""
++    waveform = torch.as_tensor(waveform)
++    if waveform.ndim != 2 or waveform.shape[0] not in (1, 2):
++        raise ValueError(
++            "A reference soundtrack must be a (channels, samples) mono or stereo waveform, got "
++            f"{tuple(waveform.shape)}"
++        )
++    waveform = waveform.to(torch.float32)
++    if waveform.shape[0] != 2:
++        waveform = waveform.expand(2, -1)
++    waveform = sinc_resample(waveform, int(sample_rate), AUDIO_SAMPLE_RATE)
++    return waveform[:, :max_samples].contiguous()
++
++
++def load_reference(kind: str, path: str, start_time_seconds: float = 0.0):
++    """Decode one reference file (PyAV, as the diffusers references' ``from_file``), seeked to
++    ``start_time_seconds`` (the visual and audio streams alike)."""
++    if kind == "image":
++        return MiniMaxH3ImageReference(image=Image.open(path).convert("RGB"))
++    if kind == "video":
++        reference = MiniMaxH3VideoReference.from_file(path)
++        if start_time_seconds > 0:
++            start = int(round(start_time_seconds * reference.fps))
++            reference.frames = reference.frames[start:]
++            if reference.audio is not None:
++                reference.audio = reference.audio[..., int(round(start_time_seconds * reference.sample_rate)) :]
++        return reference
++    if kind == "audio":
++        reference = MiniMaxH3AudioReference.from_file(path)
++        if start_time_seconds > 0:
++            reference.audio = reference.audio[..., int(round(start_time_seconds * reference.sample_rate)) :]
++        return reference
++    raise ValueError(f"unknown reference kind {kind!r}")
++
++
++def normalize_references(references, height: int, width: int, num_frames: int) -> list:
++    """Pika's ``PikaH3FlexRef2VASetupStep``: validate a request's references and put them on the
++    model's rates and the resolutions of the canvas' tier, in order."""
++    if not references:
++        raise ValueError("ref2va needs at least one reference; use t2va for text-only requests")
++    kinds = [reference.kind for reference in references]
++    for kind, limit in (("image", PIKA_MAX_IMAGES), ("video", PIKA_MAX_VIDEOS), ("audio", PIKA_MAX_AUDIOS)):
++        if kinds.count(kind) > limit:
++            raise ValueError(f"Pika H3 Flex accepts at most {limit} {kind} references, got {kinds.count(kind)}")
++    if len(kinds) > PIKA_MAX_REFERENCES:
++        raise ValueError(f"Pika H3 Flex accepts at most {PIKA_MAX_REFERENCES} references, got {len(kinds)}")
++    if set(kinds) == {"audio"}:
++        raise ValueError("an audio reference needs at least one image or video reference beside it")
++    totals = {"video": 0.0, "audio": 0.0}
++    for reference in references:
++        if reference.kind == "video":
++            duration = len(reference.frames) / float(reference.fps)
++        elif reference.kind == "audio":
++            duration = torch.as_tensor(reference.audio).shape[-1] / reference.sample_rate
++        else:
++            continue
++        if not PIKA_MIN_REFERENCE_S <= duration <= PIKA_MAX_REFERENCE_S + 1e-6:
++            raise ValueError(
++                f"every {reference.kind} reference must run {PIKA_MIN_REFERENCE_S:g} to "
++                f"{PIKA_MAX_REFERENCE_S:g} s, got {duration:.2f} s"
++            )
++        totals[reference.kind] += duration
++    for kind, total in totals.items():
++        if total > PIKA_MAX_REFERENCE_S + 1e-6:
++            raise ValueError(f"the {kind} references run {total:.2f} s, more than {PIKA_MAX_REFERENCE_S:g} s")
++
++    tier_short_edge, tier_max_pixels, reference_short_edge = pika_tier(height, width)
++    max_samples = round(num_frames / MINIMAX_H3_FPS * AUDIO_SAMPLE_RATE)
++    min_frames = VAE_FRAMES_PER_CHUNK + VAE_LATENTS_PER_CHUNK
++    normalized = []
++    for reference in references:
++        waveform = None
++        if reference.has_audio:
++            waveform = normalize_soundtrack(reference.audio, reference.sample_rate, max_samples)
++        if reference.kind == "image":
++            image = reference.image.convert("RGB")
++            w, h = image.size
++            if w > 4 * h or h > 4 * w:
++                raise ValueError(f"a reference image must be within 1:4 and 4:1, got {w}x{h}")
++            scale = reference_short_edge / min(w, h)
++            size = (
++                max(CANVAS_MULTIPLE, round(w * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE),
++                max(CANVAS_MULTIPLE, round(h * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE),
++            )
++            if image.size != size:
++                # VaeImageProcessor.resize on a PIL image: LANCZOS.
++                image = image.resize(size, Image.Resampling.LANCZOS)
++            normalized.append(MiniMaxH3ImageReference(image=image))
++        elif reference.kind == "video":
++            frames = MiniMaxH3Ref2VASetupStep._normalize_video_condition(
++                reference.frames,
++                float(reference.fps),
++                num_frames,
++                CANVAS_MULTIPLE,
++                tier_short_edge,
++                tier_max_pixels,
++                float(MINIMAX_H3_FPS),
++            )
++            if frames.shape[0] < min_frames:
++                raise ValueError(
++                    f"a video reference must hold at least {min_frames} frames at {MINIMAX_H3_FPS} fps, "
++                    f"got {frames.shape[0]}"
++                )
++            normalized.append(
++                MiniMaxH3VideoReference(
++                    frames=frames,
++                    fps=float(MINIMAX_H3_FPS),
++                    audio=waveform,
++                    sample_rate=None if waveform is None else AUDIO_SAMPLE_RATE,
++                )
++            )
++        else:
++            normalized.append(MiniMaxH3AudioReference(audio=waveform, sample_rate=AUDIO_SAMPLE_RATE))
++    return normalized
++
++
++def _broadcast_host_tensor(tensor: torch.Tensor | None, src: int = 0) -> torch.Tensor:
++    """``tensor`` (float32, on ``src``'s host) on every rank's host, over the world's CPU group."""
++    group = get_world_group().cpu_group
++    shape = torch.zeros(4, dtype=torch.int64)
++    if dist.get_rank() == src:
++        shape[: tensor.ndim] = torch.tensor(tensor.shape)
++        shape[3] = tensor.ndim
++    dist.broadcast(shape, src=src, group=group)
++    ndim = int(shape[3])
++    if dist.get_rank() != src:
++        tensor = torch.empty(tuple(shape[:ndim].tolist()), dtype=torch.float32)
++    tensor = tensor.to(torch.float32).contiguous()
++    dist.broadcast(tensor, src=src, group=group)
++    return tensor
++
++
++class NeuronPikaH3FlexRef2VAModel(NeuronPikaH3FlexModel):
++    """Pika H3 Flex ref2va on Neuron (see the module docstring). ``model_path`` is a tree whose
++    ``transformer/`` is MiniMax-H3's ``transformer_ref/`` and which holds the ``ref2va/`` adapter
++    (``tools/pika_h3_flex_tree.py --partition ref2va``)."""
++
++    tasks = ("ref2va",)
++
++    def __init__(self, model_path: str, *, adapter_path: str | None = None, **kwargs):
++        super().__init__(
++            model_path,
++            adapter_path=adapter_path or os.path.join(model_path, PIKA_REF2VA_ADAPTER),
++            **kwargs,
++        )
++        self._text_step = MiniMaxH3Ref2VATextEncoderStep(video_sample_fps=PIKA_VIDEO_SAMPLE_FPS)
++        self._audio_encoder = None
++
++    # --- references ---------------------------------------------------------------------------
++
++    def _audio_vae_encoder(self):
++        """diffusers' ``AutoencoderKLMiniMaxH3Audio`` in float32 on the host, loaded on first use
++        (rank 0 only): the Neuron audio VAE carries the decoder alone."""
++        if self._audio_encoder is None:
++            from diffusers.models.autoencoders.autoencoder_kl_minimax_h3_audio import (
++                AutoencoderKLMiniMaxH3Audio,
++            )
++
++            self._audio_encoder = AutoencoderKLMiniMaxH3Audio.from_pretrained(
++                self.model_path,
++                subfolder="audio_vae",
++                torch_dtype=torch.float32,
++                local_files_only=os.path.isdir(self.model_path),
++            ).eval()
++        return self._audio_encoder
++
++    def encode_soundtrack(self, waveform: torch.Tensor) -> torch.Tensor:
++        """A normalized ``(2, samples)`` soundtrack's clean conditioning rows, ``(2 * T, 32)``
++        channel-major, on every rank's host: the posterior mean, normalized. Encoded on rank 0."""
++        rows = None
++        if dist.get_rank() == 0:
++            vae = self._audio_vae_encoder()
++            threads = torch.get_num_threads()
++            torch.set_num_threads(min(32, os.cpu_count() or 1))
++            try:
++                posterior = vae.encode(waveform[:, None], return_dict=False)[0]
++            finally:
++                torch.set_num_threads(threads)
++            latents = posterior.mode().float().cpu().transpose(1, 2)
++            mean = torch.tensor(vae.config.latents_mean).view(1, 1, -1)
++            std = torch.tensor(vae.config.latents_std).view(1, 1, -1)
++            rows = ((latents - mean) / std).reshape(-1, vae.config.latent_channels)
++        return _broadcast_host_tensor(rows)
++
++    def encode_video_reference(self, frames: np.ndarray) -> torch.Tensor:
++        """A normalized reference video's ``(1, C, T, h, w)`` conditioning latents on the host:
++        snapped down to ``17 n + 5`` frames, encoded clip by clip (upstream ``_encode``), the
++        posterior sampled under the keyframe seed and rounded to float16, normalized."""
++        num_frames = frames.shape[0]
++        num_frames = (
++            max(1, (num_frames - VAE_LATENTS_PER_CHUNK) // VAE_FRAMES_PER_CHUNK) * VAE_FRAMES_PER_CHUNK
++            + VAE_LATENTS_PER_CHUNK
++        )
++        pixel_mean = torch.tensor(PIXEL_MEAN).view(1, -1, 1, 1, 1)
++        pixel_std = torch.tensor(PIXEL_STD).view(1, -1, 1, 1, 1)
++        pixels = torch.from_numpy(np.ascontiguousarray(frames[:num_frames])).permute(3, 0, 1, 2)[None]
++        pixels = (pixels.float().div(255.0) - pixel_mean) / pixel_std
++        vae = self.vae
++        clip = vae.config.clip_length
++        if pixels.shape[2] % clip:
++            pad = pixels[:, :, -1:].repeat(1, 1, (-pixels.shape[2]) % clip, 1, 1)
++            pixels = torch.cat([pixels, pad], dim=2)
++        moments = []
++        for start in range(0, pixels.shape[2], clip):
++            # One clip on the device at a time: the whole video would be ~1.5 GB a rank.
++            moments.append(vae._encode_clip(pixels[:, :, start : start + clip].contiguous().to(self.device)).cpu())
++        moments = torch.cat(moments, dim=2)
++        if vae.config.token_drop > 0:
++            moments = moments[:, :, : -vae.config.token_drop]
++        posterior = DiagonalGaussianDistribution(moments.float())
++        latents = posterior.sample(generator=torch.Generator().manual_seed(self._resize_keyframes.keyframe_encode_seed))
++        latents = latents.to(torch.float16).float()
++        latents_mean = torch.tensor(vae.config.latents_mean).view(1, -1, 1, 1, 1)
++        latents_std = torch.tensor(vae.config.latents_std).view(1, -1, 1, 1, 1)
++        return (latents - latents_mean) / latents_std
++
++    def encode_image_reference(self, image: Image.Image) -> torch.Tensor:
++        """A normalized image reference's ``(1, C, 1, h, w)`` latents on the host (the keyframe
++        recipe, without fl2va's bfloat16 rounding)."""
++        return encode_keyframe_condition(self.vae, image, self.device, self._resize_keyframes.keyframe_encode_seed)
++
++    def encode_references(self, references) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
++        """The visual conditioning latents and the soundtrack rows, each in packed order, on every
++        rank's host (every rank holds a video VAE: the encodes are collective)."""
++        if self.vae is None or self._vae_ranks < dist.get_world_size():
++            raise NotImplementedError("Pika ref2va on Neuron needs the video VAE on every rank")
++        condition_latents, audio_condition_latents = [], []
++        for reference in references:
++            if reference.kind == "image":
++                condition_latents.append(self.encode_image_reference(reference.image))
++            elif reference.kind == "video":
++                condition_latents.append(self.encode_video_reference(reference.frames))
++            if reference.has_audio:
++                audio_condition_latents.append(self.encode_soundtrack(reference.audio))
++        return condition_latents, audio_condition_latents
++
++    def encode_ref2va_prompt(self, prompt: str, references) -> tuple[torch.Tensor, torch.Tensor]:
++        """The conditioner's ``[1, T, text_dim]`` embedding of the ref2va presentation and each
++        row's modality tag."""
++        step = self._text_step
++        vision, image_counts, video_counts, video_timestamps = step._gather_vision_features(
++            self.processor, references, MINIMAX_H3_FPS
++        )
++        token_ids, token_tags = step._build_presentation(
++            self.tokenizer,
++            prompt,
++            references,
++            image_counts,
++            video_counts,
++            video_timestamps,
++            text_tag=MINIMAX_H3_TEXT_TAG,
++            video_tag=MINIMAX_H3_VIDEO_TAG,
++        )
++        text_inputs = self.tokenizer.pad(
++            {"input_ids": [token_ids]},
++            pad_to_multiple_of=MINIMAX_H3_TEXT_SEQ_BUCKET,
++            padding_side="right",
++            return_attention_mask=True,
++            return_tensors="pt",
++        )
++        prompt_embeds = self.text_encoder(
++            text_inputs["input_ids"],
++            text_inputs["attention_mask"],
++            vision.get("pixel_values"),
++            vision.get("image_grid_thw"),
++            vision.get("pixel_values_videos"),
++            vision.get("video_grid_thw"),
++        ).last_hidden_state.cpu()
++        return prompt_embeds, torch.tensor(token_tags, dtype=torch.long)
++
++    # --- request ------------------------------------------------------------------------------
++
++    @torch.no_grad()
++    def generate(self, prompt: str, **kwargs):
++        if kwargs.get("references") is None:
++            raise ValueError("the Pika ref2va partition serves ref2va requests only (no references given)")
++        return self.generate_ref2va(prompt, **kwargs)
++
++    @torch.no_grad()
++    def generate_ref2va(
++        self,
++        prompt: str,
++        *,
++        references: list,
++        height: int | None = None,
++        width: int | None = None,
++        num_frames: int | None = None,
++        num_steps: int | None = None,
++        generator: torch.Generator | None = None,
++        flow_shift: float | None = None,
++        audio_flow_shift: float | None = None,
++        **unused,
++    ) -> tuple[torch.Tensor | None, torch.Tensor | None, dict]:
++        """Generate one video and its soundtrack from ``references`` (diffusers
++        ``MiniMaxH3{Image,Video,Audio}Reference``, decoded, in order) and ``prompt``. Returns
++        ``(video, audio, metrics)`` as ``NeuronMiniMaxH3Model.generate``."""
++        t_start = time.perf_counter()
++        if not prompt:
++            raise ValueError("Pika ref2va requires a text prompt")
++        num_steps = int(num_steps or PIKA_DEFAULT_STEPS)
++        pika_knots(num_steps)
++        if generator is None:
++            generator = torch.Generator().manual_seed(0)
++        # References never bind the canvas: the target's own (16:9 at 768 unless given).
++        height, width, num_frames = self.resolve_geometry(height, width, num_frames)
++        num_latent_frames = video_latent_num_frames(num_frames, VAE_FRAMES_PER_CHUNK, VAE_LATENTS_PER_CHUNK)
++        latent_height, latent_width = height // VAE_SPATIAL_COMPRESSION, width // VAE_SPATIAL_COMPRESSION
++        num_audio_latents = audio_latent_num_frames(num_frames)
++        patch_size = tuple(self.transformer.config.patch_size)
++
++        references = normalize_references(references, height, width, num_frames)
++
++        marks = StageMarks(device_events=self.is_output_rank)
++        text_start = marks.mark()
++        prompt_embeds, text_token_tags = self.encode_ref2va_prompt(prompt, references)
++        vae_encode_start = marks.mark()
++        condition_latents, audio_condition_latents = self.encode_references(references)
++        vae_encode_end = marks.mark()
++
++        layout = MiniMaxH3Ref2VAPrepareLayoutStep.build_ref2va_packed_sequence(
++            text_token_tags,
++            references,
++            condition_latents,
++            audio_condition_latents,
++            num_latent_frames,
++            latent_height,
++            latent_width,
++            num_audio_latents,
++            patch_size,
++            MINIMAX_H3_AUDIO_CHANNELS,
++            MINIMAX_H3_AUDIO_TAG,
++            MINIMAX_H3_VIDEO_TAG,
++        )
++
++        # The reference's draw order: each visual reference's noise augmentation in packed order,
++        # the target video noise as a latent tensor, then the target audio noise in row layout.
++        noise_aug = self._resize_keyframes.keyframe_noise_aug
++        condition_rows = []
++        for condition in condition_latents:
++            noise = randn_tensor(condition.shape, generator=generator, dtype=torch.float32)
++            condition_rows.append(
++                patchify_video_latents(self.scheduler.scale_noise(condition, float(noise_aug), noise), patch_size)
++            )
++        latents = randn_tensor(
++            (1, self.transformer.config.in_channels, num_latent_frames, latent_height, latent_width),
++            generator=generator,
++            dtype=torch.float32,
++        )
++        audio_rows = randn_tensor(
++            (num_audio_latents * MINIMAX_H3_AUDIO_CHANNELS, self.transformer.config.audio_in_channels),
++            generator=generator,
++            dtype=torch.float32,
++        )
++        video_rows = torch.cat([*condition_rows, patchify_video_latents(latents, patch_size)])
++        audio_rows = torch.cat([*audio_condition_latents, audio_rows])
++
++        for scheduler, shift in ((self.scheduler, flow_shift), (self.audio_scheduler, audio_flow_shift)):
++            scheduler.set_shift(scheduler.config.shift if shift is None else shift)
++        denoise_start = marks.mark()
++        self._generator = generator
++        try:
++            video_rows, audio_rows, step_marks = self.denoise(
++                prompt_embeds, layout, video_rows, audio_rows, num_steps, marks=marks
++            )
++        finally:
++            self._generator = None
++        decode_start = marks.mark()
++        finite = bool(torch.isfinite(video_rows).all() and torch.isfinite(audio_rows).all())
++        self._raise_on_any_rank(
++            None if finite else ValueError("Neuron pipeline produced non-finite values"), "denoise"
++        )
++        latent_shape = (1, self.transformer.config.in_channels, num_latent_frames, latent_height, latent_width)
++        audio_pieces, audio_error = None, None
++        if self._decode_audio_first(latent_shape):
++            audio_pieces, audio_error = self._try_decode_audio_windows(audio_rows, num_audio_latents)
++        vae_decode_start = marks.mark()
++        video = self.decode_frames(
++            self.unpack_video(video_rows, num_latent_frames, latent_height, latent_width)
++        )
++        audio_decode_start = marks.mark()
++        if audio_pieces is None and audio_error is None:
++            audio_pieces, audio_error = self._try_decode_audio_windows(audio_rows, num_audio_latents)
++        self._raise_on_any_rank(audio_error, "audio decode")
++        audio = self.decode_audio(audio_rows, num_audio_latents, audio_pieces)
++        audio_decode_end = marks.mark()
++
++        e2e = time.perf_counter() - t_start
++        step_seconds = [marks.seconds(a, b) for a, b in zip(step_marks, step_marks[1:])]
++        kinds = [reference.kind + ("+audio" if reference.has_audio and reference.kind != "audio" else "") for reference in references]
++        metrics = {
++            "text_encode_seconds": marks.seconds(text_start, vae_encode_start),
++            "vae_encode_seconds": marks.seconds(vae_encode_start, vae_encode_end),
++            "denoise_seconds": marks.seconds(denoise_start, decode_start),
++            "denoise_step_seconds": step_seconds,
++            "denoise_step_p50_seconds": statistics.median(step_seconds) if step_seconds else 0.0,
++            "vae_decode_seconds": marks.seconds(vae_decode_start, audio_decode_start),
++            "audio_decode_seconds": marks.seconds(decode_start, vae_decode_start)
++            + marks.seconds(audio_decode_start, audio_decode_end),
++            "e2e_forward_seconds": e2e,
++            "frames_per_second": num_frames / e2e,
++            "num_frames": num_frames,
++            "height": height,
++            "width": width,
++            "num_steps": len(step_seconds),
++            "task": "pika ref2va " + "+".join(kinds),
++            "sequence_rows": int(layout[0].shape[0]),
++        }
++        if not self.is_output_rank:
++            return None, None, metrics
++        logger.info(
++            "MiniMax-H3 %s %dx%dx%d, %d steps, %d rows: text encode %.2fs, reference encode %.2fs, "
++            "denoise %.2fs, VAE decode %.2fs, audio decode %.2fs, total %.2fs",
++            metrics["task"],
++            height,
++            width,
++            num_frames,
++            len(step_seconds),
++            metrics["sequence_rows"],
++            metrics["text_encode_seconds"],
++            metrics["vae_encode_seconds"],
++            metrics["denoise_seconds"],
++            metrics["vae_decode_seconds"],
++            metrics["audio_decode_seconds"],
++            e2e,
++        )
++        return video, audio, metrics
++
++
++def read_partition(model_path: str) -> str:
++    """The Pika partition a checkpoint tree serves: ``model_index.json``'s ``_pika_h3_flex``
++    (written by ``tools/pika_h3_flex_tree.py``), ``fl2va`` by default."""
++    path = os.path.join(model_path, "model_index.json")
++    if os.path.isfile(path):
++        with open(path) as f:
++            partition = (json.load(f).get("_pika_h3_flex") or {}).get("partition")
++        if partition:
++            return partition
++    return "fl2va"
 diff --git a/sglang_neuron/diffusion/platform.py b/sglang_neuron/diffusion/platform.py
 index 0f0301b..5ad0a24 100644
 --- a/sglang_neuron/diffusion/platform.py
@@ -648,10 +1873,10 @@ index a07383a..f96dad5 100644
      # The Wan2.2 A14B Hub IDs (and local directories of that basename) resolve to the Neuron
 diff --git a/tests/test_pika_h3_flex.py b/tests/test_pika_h3_flex.py
 new file mode 100644
-index 0000000..ae3770e
+index 0000000..8aca9b1
 --- /dev/null
 +++ b/tests/test_pika_h3_flex.py
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,232 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""CPU checks of the Pika H3 Flex port (no Neuron device, no checkpoint).
 +
@@ -806,12 +2031,90 @@ index 0000000..ae3770e
 +    assert pika_h3_flex.pika_knots(2) == (1000, 250, 0)
 +    with pytest.raises(ValueError):
 +        pika_h3_flex.pika_knots(4)
++
++
++def test_renoise_update_freezes_reference_audio():
++    g = torch.Generator().manual_seed(2)
++    num_condition, rows, ch, ref_audio, audio_rows, audio_ch = 2, 6, 4, 3, 5, 4
++    video = torch.randn(rows, ch, generator=g)
++    audio = torch.randn(audio_rows, audio_ch, generator=g)
++    noise_pred = torch.randn(1, num_condition + rows, ch, generator=g).bfloat16()
++    audio_pred = torch.randn(1, ref_audio + audio_rows, audio_ch, generator=g).bfloat16()
++    vn, an = torch.randn(rows, ch, generator=g), torch.randn(audio_rows, audio_ch, generator=g)
++    cond = torch.randn(num_condition, ch, generator=g).bfloat16()
++    audio_cond = torch.randn(ref_audio, audio_ch, generator=g).bfloat16()
++    sig = torch.tensor([[0.9, 0.6], [0.5, 0.2]])
++    _, a_next, _, audio_hidden = pika_h3_flex.renoise_update(
++        noise_pred, audio_pred, video, audio, sig, vn, an, cond, torch.bfloat16, audio_cond
++    )
++    want_a = (1 - 0.2) * (audio + 0.5 * audio_pred[0, ref_audio:].float()) + 0.2 * an
++    torch.testing.assert_close(a_next, want_a)
++    torch.testing.assert_close(audio_hidden[0, :ref_audio], audio_cond, rtol=0, atol=0)
++    torch.testing.assert_close(audio_hidden[0, ref_audio:], want_a.bfloat16(), rtol=0, atol=0)
++
++
++def _ref2va():
++    from sglang_neuron.diffusion.models.minimax_h3 import pika_h3_flex_ref2va
++
++    return pika_h3_flex_ref2va
++
++
++def test_sinc_resample_matches_torchaudio():
++    torchaudio = pytest.importorskip("torchaudio")
++    x = torch.randn(2, 44100 * 2, generator=torch.Generator().manual_seed(3))
++    for orig in (44100, 48000, 16000):
++        want = torchaudio.transforms.Resample(orig, 32000)(x)
++        got = _ref2va().sinc_resample(x, orig, 32000)
++        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
++
++
++def test_sinc_resample_preserves_a_tone():
++    sr, f = 44100, 440.0
++    t = torch.arange(sr) / sr
++    x = torch.sin(2 * torch.pi * f * t)[None].repeat(2, 1)
++    y = _ref2va().sinc_resample(x, sr, 32000)
++    assert y.shape == (2, 32000)
++    ty = torch.arange(32000) / 32000
++    # Away from the edges the resampled tone is the tone.
++    torch.testing.assert_close(y[:, 200:-200], torch.sin(2 * torch.pi * f * ty)[None, 200:-200].repeat(2, 1), atol=2e-3, rtol=0)
++
++
++def test_tiers():
++    tier = _ref2va().pika_tier
++    assert tier(768, 1344) == (768, 1344 * 768, 2048)
++    assert tier(480, 832) == (480, 832 * 480, 1024)
++    assert tier(4000, 4000)[0] == 2176
++
++
++def test_video_blocks_split_t_major():
++    from sglang_neuron.diffusion.models.minimax_h3.encoders import NeuronQwen3VLTextEncoder
++
++    grid = torch.tensor([[3, 4, 6]])
++    pixels = torch.arange(3 * 4 * 6)[:, None].float()
++    blocks = NeuronQwen3VLTextEncoder._video_blocks(pixels, grid)
++    assert len(blocks) == 3
++    for i, (block, block_grid) in enumerate(blocks):
++        assert block_grid.tolist() == [1, 4, 6]
++        torch.testing.assert_close(block[:, 0], torch.arange(i * 24, (i + 1) * 24).float())
++
++
++def test_stage_layer_ranges():
++    from sglang_neuron.diffusion.models.minimax_h3.encoders import stage_layer_ranges
++
++    assert stage_layer_ranges(50, 8) == [(0, 7), (7, 14), (14, 20), (20, 26), (26, 32), (32, 38), (38, 44), (44, 50)]
++    assert stage_layer_ranges(50, 1) == [(0, 50)]
++    for stages in range(1, 51):
++        ranges = stage_layer_ranges(50, stages)
++        assert ranges[0][0] == 0 and ranges[-1][1] == 50
++        assert all(a[1] == b[0] for a, b in zip(ranges, ranges[1:]))
++        sizes = [b - a for a, b in ranges]
++        assert max(sizes) - min(sizes) <= 1 and sizes == sorted(sizes, reverse=True)
 diff --git a/tools/pika_h3_flex_tree.py b/tools/pika_h3_flex_tree.py
 new file mode 100644
-index 0000000..9f9c259
+index 0000000..befafba
 --- /dev/null
 +++ b/tools/pika_h3_flex_tree.py
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,117 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: Apache-2.0
 +"""Link a Pika H3 Flex checkpoint directory for the Neuron pipeline from a MiniMax-H3 download and
@@ -834,10 +2137,17 @@ index 0000000..9f9c259
 +loader checks that every component an index names is present, and this partition has no
 +``transformer_ref`` (ref2va's).
 +
++``--partition ref2va`` links the ref2va partition instead: ``transformer/`` is MiniMax-H3's
++``transformer_ref/`` and the adapter is ``ref2va/``; ``model_index.json`` records the partition
++(``_pika_h3_flex``), which selects the Neuron ref2va model. Serve each partition with its own
++engine.
++
 +The links are relative, so the tree works wherever the parent directory is mounted.
 +
 +    python tools/pika_h3_flex_tree.py --minimax-h3 /data/models/MiniMax-H3 \
 +        --pika /data/models/Pika-H3-Flex --out /data/models/Pika-H3-Flex-Neuron
++    python tools/pika_h3_flex_tree.py --partition ref2va --minimax-h3 /data/models/MiniMax-H3 \
++        --pika /data/models/Pika-H3-Flex --out /data/models/Pika-H3-Flex-Ref2VA-Neuron
 +"""
 +
 +import argparse
@@ -851,14 +2161,15 @@ index 0000000..9f9c259
 +    "modular_model_index.json",
 +    "scheduler",
 +    "audio_scheduler",
-+    "fl2va",
 +    "LICENSE",
 +    "NOTICE",
 +    "README.md",
 +    "THIRD_PARTY_NOTICES.md",
 +    "SHA256SUMS",
 +)
-+REQUIRED = ("modular_model_index.json", "scheduler", "audio_scheduler", "fl2va/adapter.safetensors")
++REQUIRED = ("modular_model_index.json", "scheduler", "audio_scheduler")
++# Per partition: the MiniMax-H3 DiT linked as transformer/, and Pika's adapter directory.
++PARTITIONS = {"fl2va": ("transformer", "fl2va"), "ref2va": ("transformer_ref", "ref2va")}
 +
 +
 +def _link(src: str, dst: str) -> None:
@@ -873,10 +2184,12 @@ index 0000000..9f9c259
 +    ap.add_argument("--minimax-h3", required=True, help="MiniMax-H3 download (its base components)")
 +    ap.add_argument("--pika", required=True, help="Pika-H3-Flex download")
 +    ap.add_argument("--out", required=True, help="the directory to link")
++    ap.add_argument("--partition", choices=sorted(PARTITIONS), default="fl2va")
 +    args = ap.parse_args()
 +    mm, pika, out = (os.path.abspath(p) for p in (args.minimax_h3, args.pika, args.out))
++    trunk, adapter_dir = PARTITIONS[args.partition]
 +
-+    for entry in REQUIRED:
++    for entry in (*REQUIRED, f"{adapter_dir}/adapter.safetensors"):
 +        if not os.path.exists(os.path.join(pika, entry)):
 +            print(f"error: {pika} has no {entry}", file=sys.stderr)
 +            return 1
@@ -885,14 +2198,16 @@ index 0000000..9f9c259
 +            print(f"error: {pika} is not a Pika H3 Flex download", file=sys.stderr)
 +            return 1
 +    for component in BASE_COMPONENTS:
-+        path = os.path.join(mm, component)
++        path = os.path.join(mm, trunk if component == "transformer" else component)
 +        if not os.path.isdir(path) or not any(n.endswith(".safetensors") for n in os.listdir(path)):
 +            print(f"error: {mm}/{component} holds no weights", file=sys.stderr)
 +            return 1
 +
 +    os.makedirs(out, exist_ok=True)
 +    for component in BASE_COMPONENTS:
-+        _link(os.path.join(mm, component), os.path.join(out, component))
++        source = trunk if component == "transformer" else component
++        _link(os.path.join(mm, source), os.path.join(out, component))
++    _link(os.path.join(pika, adapter_dir), os.path.join(out, adapter_dir))
 +    for entry in BASE_CONFIGS:
 +        _link(os.path.join(mm, entry), os.path.join(out, entry))
 +    for entry in PIKA_ENTRIES:
@@ -902,6 +2217,7 @@ index 0000000..9f9c259
 +    with open(os.path.join(pika, "modular_model_index.json")) as f:
 +        modular = json.load(f)
 +    index = {k: v for k, v in modular.items() if k.startswith("_") and k != "_blocks_class_name"}
++    index["_pika_h3_flex"] = {"partition": args.partition}
 +    for name, spec in modular.items():
 +        if isinstance(spec, list) and len(spec) == 3 and os.path.exists(os.path.join(out, name)):
 +            index[name] = spec[:2]
@@ -910,7 +2226,7 @@ index 0000000..9f9c259
 +        os.remove(index_path)
 +    with open(index_path, "w") as f:
 +        json.dump(index, f, indent=2)
-+    print(f"linked {out}: {sorted(k for k in index if not k.startswith('_'))}")
++    print(f"linked {out} ({args.partition}): {sorted(k for k in index if not k.startswith('_'))}")
 +    return 0
 +
 +
