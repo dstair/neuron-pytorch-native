@@ -125,6 +125,31 @@ FP8 FFN v1 (+ConvRot): memory -1.1 GB/core, step -0.8%. **FP8 FFN v2 (fp8_linear
   recompiled; README's run: 2.50 s steps). `r10gath` (`PIKA_RING_MAX_LOCAL_ROWS=0`, gathered K/V
   everywhere) running.
 
+## Overall run time, 5 s t2va (2026-11-21 00:00-00:45 UTC)
+- Warm 5 s request (FP8 v2b): wall 7.9 s with frames returned to the client / 7.2 s server-style
+  (paths only). Outside the stages: frames to client ~0.4 s (client mode only), save ~0.6-0.8 s.
+- **x264 `superfast`** (Pika sampling-params default, scratch `8e0f1ba`): -0.17..-0.20 s per
+  request; re-encode PSNR vs decoded frames 39.6 vs 40.1 dB (`fast`), file +17%.
+- **AdaLN-ROW -> prequantized FP8 FFN** (option 2): works (bit-identical downstream), net +2.5%
+  (AdaLN +0.12 ms, FFN -0.055 ms at 4736 rows): `PIKA_FP8_PREQUANT` default off.
+- **VAE decode timing** (`PIKA_VAE_TIMING=1`, warm 5 s, 1.12-1.14 s): tile exec 784-812 ms (7x4x7
+  = 196 tiles of a (1,24,7,16,16) latent, 256x256 px; 49 (chunk, column) runs of 4 row-tiles over
+  64 ranks, 15 idle: the critical path is 4 tiles), finish graph 151, gather to rank 0's host 135,
+  stitch 26, tails 18-21. Encode-while-decode can only overlap the last ~135 ms: not built.
+- **VAE tile profile** (`tools/vae_tile_prof.py`, `/data/prof/summ_vae_tile.json`): 189 ms device,
+  9.66 TFLOP (36-layer ViT at 1792 tokens x 2048 + upsampling), 51 TFLOPS = MFU 32%, PE active
+  80%, 55% of the time throttled to half rate, 48 GB HBM traffic of which 30.6 GB SBUF spill;
+  uniform over the run (the ViT layers). Levers: tiles <= 192 AND per-tile (not per-column) rank
+  layout -> 3 tiles critical path (~-200 ms; needs a min overlap 32 px for 6 columns + a row-seam
+  all-gather); FP8 ViT linears (~-0.3 s, pixel-quality risk). Not started.
+- **MP4 saved on the output rank** (scratch `dff10a5`, `51a67be`; `video_save.save_mp4`): for
+  server-style requests (SGLang's own `can_encode_while_decoding` gate) the Neuron stage writes the
+  MP4 and returns `output_file_paths` (the worker skips its save). 6 raw-H.264 x264 segments in
+  parallel (no B-frames), PyAV mux at exact frame timestamps (the MP4 concat demuxer / ffmpeg's
+  guessed timestamps fail SGLang's exact-24-fps output check), AAC stream-copy mux. Idle box:
+  244 ms vs SGLang's 494 ms; PSNR vs source 39.7 vs 39.6 dB; file +24%. `PIKA_STAGE_SAVE=0` off.
+  End-to-end rerun `ss5` (queue33) in flight.
+
 ## In flight (box queue, 20:57 UTC; instance expected to be lost ~05:30 UTC 2026-11-21)
 `queue26.sh`: `probe15b` (15 s, `PIKA_RING_PROBE=1 PIKA_RING_PROBE_BLOCKS=0,36,44`, tree
 `/data/sgl-probe2`, cache `/data/cache_probe2`; all-47-block probe = NRT_RESOURCE) ->
