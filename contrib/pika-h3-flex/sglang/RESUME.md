@@ -59,7 +59,9 @@ FP8 FFN v2: FFN 1.84x BF16 on device, DiT step -6.3%, -1.44 GB/core, 4-seed qual
 4, ~half a day with a warm cache rebuilt from scratch: the compile cache is lost, so the first
 request of each shape recompiles, 5-41 min each).
 
-**B. trn2.3xlarge** (1 Trainium2: 4 logical cores at LNC2 / 8 at LNC1, ~96 GB HBM = the same
+**B. trn2.3xlarge** — chosen; the step-by-step plan is `PLAN-trn2-3xl.md` (it supersedes the
+estimates below: the DiT's 26 GB of AdaLN projections can become a ~0.3 GB precomputed table,
+which with FP8 attention/FFN/text encoder puts the weights at ~17 GB a core). (1 Trainium2: 4 logical cores at LNC2 / 8 at LNC1, ~96 GB HBM = the same
 24 GB a logical core as the 48xl, 128 GiB host RAM, 12 vCPUs). A real port, not a config change:
 - **Memory is the problem.** BF16 weights are ~124 GB (DiT 66 + text encoder ~52 + VAE 5 +
   audio 0.6) vs 96 GB HBM, and the host's 128 GiB can hold host copies of only about one of the
