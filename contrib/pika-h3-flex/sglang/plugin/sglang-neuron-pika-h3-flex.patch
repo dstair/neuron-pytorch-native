@@ -1,15 +1,3 @@
-diff --git a/sglang_neuron/diffusion/__pycache__/minimax_h3_pipeline.cpython-39.pyc b/sglang_neuron/diffusion/__pycache__/minimax_h3_pipeline.cpython-39.pyc
-new file mode 100644
-index 0000000..a1cb251
-Binary files /dev/null and b/sglang_neuron/diffusion/__pycache__/minimax_h3_pipeline.cpython-39.pyc differ
-diff --git a/sglang_neuron/diffusion/__pycache__/video_save.cpython-39.pyc b/sglang_neuron/diffusion/__pycache__/video_save.cpython-39.pyc
-new file mode 100644
-index 0000000..de05948
-Binary files /dev/null and b/sglang_neuron/diffusion/__pycache__/video_save.cpython-39.pyc differ
-diff --git a/sglang_neuron/diffusion/distributed/autoencoders/__pycache__/autoencoder_kl_minimax_h3.cpython-39.pyc b/sglang_neuron/diffusion/distributed/autoencoders/__pycache__/autoencoder_kl_minimax_h3.cpython-39.pyc
-new file mode 100644
-index 0000000..6b282db
-Binary files /dev/null and b/sglang_neuron/diffusion/distributed/autoencoders/__pycache__/autoencoder_kl_minimax_h3.cpython-39.pyc differ
 diff --git a/sglang_neuron/diffusion/distributed/autoencoders/autoencoder_kl_minimax_h3.py b/sglang_neuron/diffusion/distributed/autoencoders/autoencoder_kl_minimax_h3.py
 index a8760e5..315b529 100644
 --- a/sglang_neuron/diffusion/distributed/autoencoders/autoencoder_kl_minimax_h3.py
@@ -96,10 +84,6 @@ index a8760e5..315b529 100644
          return self.distributed_executor.execute(
              z,
              DistributedOperator(
-diff --git a/sglang_neuron/diffusion/kernels/flux/__pycache__/adaln_quant.cpython-39.pyc b/sglang_neuron/diffusion/kernels/flux/__pycache__/adaln_quant.cpython-39.pyc
-new file mode 100644
-index 0000000..d86d124
-Binary files /dev/null and b/sglang_neuron/diffusion/kernels/flux/__pycache__/adaln_quant.cpython-39.pyc differ
 diff --git a/sglang_neuron/diffusion/kernels/flux/adaln_quant.py b/sglang_neuron/diffusion/kernels/flux/adaln_quant.py
 index dcb6eae..1626acc 100644
 --- a/sglang_neuron/diffusion/kernels/flux/adaln_quant.py
@@ -505,18 +489,6 @@ index 69e6fcf..d328c69 100644
 +PIKA_H3_FLEX_CLASS_NAME = "PikaH3FlexModularPipeline"
 +PIKA_H3_FLEX_PIPELINE_NAME = "PikaH3FlexPipeline"
 +PIKA_H3_FLEX_HF_PATHS = ("Pika-Labs/Pika-H3-Flex",)
-diff --git a/sglang_neuron/diffusion/models/minimax_h3/__pycache__/minimax_h3_transformer.cpython-39.pyc b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/minimax_h3_transformer.cpython-39.pyc
-new file mode 100644
-index 0000000..9b1d133
-Binary files /dev/null and b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/minimax_h3_transformer.cpython-39.pyc differ
-diff --git a/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex.cpython-39.pyc b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex.cpython-39.pyc
-new file mode 100644
-index 0000000..1ece3be
-Binary files /dev/null and b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex.cpython-39.pyc differ
-diff --git a/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex_ref2va.cpython-39.pyc b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex_ref2va.cpython-39.pyc
-new file mode 100644
-index 0000000..4c6ada1
-Binary files /dev/null and b/sglang_neuron/diffusion/models/minimax_h3/__pycache__/pika_h3_flex_ref2va.cpython-39.pyc differ
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/encoders.py b/sglang_neuron/diffusion/models/minimax_h3/encoders.py
 index fdb0b46..dd78f62 100644
 --- a/sglang_neuron/diffusion/models/minimax_h3/encoders.py
@@ -2579,14 +2551,6 @@ index a07383a..f96dad5 100644
      # SGLang's own TP / SP / CFG groups on the Neuron layout; the models use them (distributed.groups).
      diffusion_mesh_rank_order.register(HookRegistry, HookType.AROUND)
      # The Wan2.2 A14B Hub IDs (and local directories of that basename) resolve to the Neuron
-diff --git a/sglang_neuron/diffusion/quantization/__pycache__/adaln_kernels.cpython-39.pyc b/sglang_neuron/diffusion/quantization/__pycache__/adaln_kernels.cpython-39.pyc
-new file mode 100644
-index 0000000..7145bc3
-Binary files /dev/null and b/sglang_neuron/diffusion/quantization/__pycache__/adaln_kernels.cpython-39.pyc differ
-diff --git a/sglang_neuron/diffusion/quantization/__pycache__/fp8_linear.cpython-39.pyc b/sglang_neuron/diffusion/quantization/__pycache__/fp8_linear.cpython-39.pyc
-new file mode 100644
-index 0000000..a3cc7d4
-Binary files /dev/null and b/sglang_neuron/diffusion/quantization/__pycache__/fp8_linear.cpython-39.pyc differ
 diff --git a/sglang_neuron/diffusion/quantization/adaln_kernels.py b/sglang_neuron/diffusion/quantization/adaln_kernels.py
 index 55dfd20..0e27309 100644
 --- a/sglang_neuron/diffusion/quantization/adaln_kernels.py

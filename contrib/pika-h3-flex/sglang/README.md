@@ -5,7 +5,7 @@ Port of Pika-H3-Flex (MiniMax-H3 + Pika's six-step LoRA adapter) to the
 ([recipe](https://github.com/sgl-project/sglang-neuron/blob/main/docs/model-recipes/minimax-h3.md)),
 on PyTorch Native (torch-neuronx 2.14.3), trn2.48xlarge, TP=8 × CP=8 on 64 logical cores.
 
-It covers t2va, fl2va (first/last keyframes), **15 s** clips and **ref2va with video
+It covers t2va, fl2va (first/last keyframes), **15 s** clips and **ref2va with video and image
 references** (with their soundtrack). It replaces the vLLM-Omni port in this directory
 (`../deploy/apply_*.py`) for those tasks, and is **about 3–10× faster per request**.
 
@@ -22,6 +22,8 @@ references** (with their soundtrack). It replaces the vLLM-Omni port in this dir
 | Pika t2va **15 s** (362 frames), 6 steps | 144 s (TP8×CP8 + host weight swap) | **45.4 s** (5.6 s/step, VAE 4.4 s) |
 | Pika **ref2va**, 5 s reference video (+soundtrack) → 5 s, 6 steps | — | **49.2 s** (ref encode 19.2 s, 3.1 s/step, 81.6k rows) |
 | MiniMax-H3 base t2va, 50 steps (49 DiT forwards) | — | **44.0 s** (0.84–0.90 s/step) |
+| Pika **ref2va**, 2 image refs (2048 px) + 5 s video ref → 5 s, 6 steps | — | **runs** (111k rows); 2,445 s/request with the NEFF unload, see *Memory* 4 |
+| **Pika t2va 5 s, FP8 FFN v2 + x264 superfast, server-style** (MP4 path returned) | — | **6.95 s** (0.80 s/step, VAE 1.18 s, MP4 0.31 s) |
 
 15 s: the third warm request. The second one pays a one-off ~67 s on its first step: the DiT
 graph recompiles once after its weights first come back from the host (see *Memory*). ref2va:
@@ -32,6 +34,10 @@ envelope correlates 0.992 with the reference's (0.23 for an unrelated clip); see
 Throughput: one 64-core engine at 7.6 s/request is ~470 req/h; the vLLM port's ceiling was
 8 × TP=8 engines ≈ 350 req/h. So this is ~11× lower latency and ~1.3× higher throughput on the
 same box.
+
+The last row is the fastest configuration measured (2026-11-21, with the final patch's code, see
+*Request time*). The rows above it are BF16 with SGLang's default `fast` x264 preset and the
+frames returned to the client, which costs ~0.9 s more per 5 s request.
 
 Wall time is `DiffGenerator.generate` end to end (it includes the MP4 mux). Per-stage times are
 SGLang's request metrics, recorded on rank 0. Raw logs: `results/`.
@@ -54,21 +60,67 @@ over all 8 CP groups), the 8.3 GB DiT shard and a VAE copy. 15 s failed to load 
    host-RAM cost (the alternative, parking the encoder on the host, OOM-killed the 2 TB host).
    On for Pika (`text_encoder_stages`), off for base MiniMax-H3.
 2. **Ring attention limited to ≤ 10,240 rows per core** (`_RING_MAX_LOCAL_ROWS`). The NKI
-   const-max ring kernel returns all-non-finite output at 15 s (~13.6k rows/core) and is exact at
-   10 s (~9.8k); past the limit every block attends over all-gathered K/V, which a standalone test
-   showed exact at the 15 s shape (13.6k × 109k). Kernel bug not root-caused.
+   const-max ring kernel returns all-non-finite output in the DiT at 15 s (~13.6k rows/core) and is
+   exact at 10 s (~9.8k); past the limit every block attends over all-gathered K/V (exact at the 15
+   s shape). **Not a size bug**: standalone on the production 64-rank CP rings
+   (`tools/ring_sweep.py`), the kernel is exact at 13,632 rows/rank with random data, with block
+   44's real QK-norm gains (bound 95 nats, the highest of any ring block) and with pad keys; it
+   clamps its softmax sum, so underflow cannot make NaN. The failure needs the DiT graph or real
+   activations; an in-model probe (`PIKA_RING_PROBE=1`, ring vs gathered per block) does not fit
+   HBM on all 47 ring blocks and the 3-block one did not finish before the box was lost. Worth
+   ~7% of the denoise (10 s: 2.64 vs 2.85 s/step ring vs gathered). nkilib's online-softmax
+   `ring_attention_spmd_fwd` is exact at 13,632 rows (105 vs 91-101 ms for the const-max kernel)
+   but has no pad-key masking, which the DiT needs.
 3. **DiT weights parked on the host during a long request's decode** (`_park_transformer`, above
    80k generated rows). A 15 s DiT NEFF keeps ~8 GB of DMA spill rings resident per HBM, which
    leaves the VAE decode ~0.2 GB; the host copy is made once, so each 15 s request pays one
    ~8 GB/core host-to-device copy (~1 s) and, once per process, a DiT graph recompile.
-4. **Loaded NEFFs unloaded before a long ref2va request's DiT** (`unload_neffs`, above 85k rows,
-   ref2va only; **pending verification on the full run**). torch-neuronx keeps every loaded NEFF
-   (code, DMA spill rings, scratchpad reservation) for the life of the process, with no unload API.
-   With image references, the encode-phase NEFFs (one holds a 4.6 GB scratchpad) left the DiT's
-   ~10 GB of spill rings per HBM no room (`NRT_RESOURCE`). `unload_neffs` calls torch-neuronx's
-   exported `ModelHandleCache::Clear()` through ctypes: every NEFF is `nrt_unload`ed, and the next
-   call reloads it from the host copy of the NEFF, with no recompile. It runs again before the next
-   request's encodes.
+4. **ref2va with image references: residency schedule** (`park_text_encoder_above_rows`, 85k
+   rows, ref2va only; **not yet run end to end**). With two 2048-px image references (111k rows)
+   the DiT NEFF failed to load beside the encodes' NEFFs (one holds a 4.6 GB scratchpad), 44 MB
+   short with the VAE already parked. First fix, measured: `unload_neffs` (torch-neuronx's exported
+   `ModelHandleCache::Clear()` through ctypes) fits it and the output is right (frames follow the
+   reference dancer with the image-reference character and shop, `results/r2v_img_grid.jpg`;
+   soundtrack envelope corr 0.990; both requests bit-identical), but every NEFF then reloads each
+   request: 481 s of text encode and a 1,879 s DiT first step, 2,445 s per request
+   (`results/pika_ref2va_images_5s.json`). Replacement in the patch: no unload; above the
+   threshold the text encoder's weights wait on the host (`SharedHostCopy`, one per rank) during
+   the DiT, and from then on the VAE's during the next text encode. `unload_neffs` stays
+   available (`unload_neffs_above_rows`, None by default).
+
+## Request time, 5 s t2va (warm, 2026-11-21)
+
+| | wall | in the pipeline | outside it |
+|---|---|---|---|
+| BF16, `fast`, frames to the client (the table above) | 7.69-7.72 s | 6.62-6.68 s | save + frame transfer ~1.0 s |
+| FP8 v2, `fast`, frames to the client | 7.92 s | 6.70 s | save 0.81 s |
+| FP8 v2, `superfast`, frames to the client | 7.43-7.61 s | 6.42-6.58 s | save 0.61-0.62 s |
+| FP8 v2, `superfast`, server-style, SGLang saves | 7.03 s | | save ~0.6 s after the pipeline |
+| **FP8 v2, `superfast`, server-style, MP4 saved in the stage** | **6.95-6.96 s** | | save 0.31 s, in the stage |
+
+- **x264 `superfast`** is the Pika default (`NeuronPikaH3FlexSamplingParams.x264_preset`):
+  0.17-0.20 s less per request; re-encode PSNR vs the decoded frames 39.6 vs 40.1 dB, file +17%.
+- **MP4 saved by the Neuron stage** (`video_save.save_mp4`, for the requests SGLang itself would
+  stream to a file; `PIKA_STAGE_SAVE=0` turns it off): 6 raw-H.264 x264 segments encoded in
+  parallel without B-frames, muxed with PyAV at exact frame timestamps (ffmpeg's concat demuxer
+  leaves a 23.995 fps average that SGLang's MiniMax-H3 output check rejects), AAC stream-copy
+  mux. 0.24 s on an idle host vs SGLang's 0.49 s; PSNR vs source 39.7 vs 39.6 dB; file +24%.
+  Files pass SGLang's output check (124 frames, 5.1667 s, 32 kHz AAC).
+- **VAE decode** (1.12-1.18 s; `PIKA_VAE_TIMING=1` logs its phases): tile execution 784-812 ms,
+  finish graph 151, gather to rank 0's host 135, stitches 45. 196 tiles (7 chunks x 4 rows x 7
+  columns of 256 px, min overlap 64) go out as 49 (chunk, column) runs of 4 tiles over 64 ranks,
+  so the critical path is 4 tile decodes of ~198 ms. One tile (`tools/vae_tile_prof.py`, profile
+  `results/prof_vae_tile_summary.json`): 189 ms on the device, 9.66 TFLOP, MFU 32%, PE active
+  80%, 55% of the time power-throttled to half rate, 30.6 GB of SBUF spill. Encoding while
+  the VAE decodes (SGLang's CUDA path) can overlap only the last ~135 ms: not built.
+  Untried levers: <= 192 tiles (32 px min overlap for 6 columns) with one tile per rank
+  (critical path 3 tiles, ~-200 ms, needs a row-seam all-gather); FP8 ViT linears (~-0.3 s, pixel
+  quality risk).
+- **AdaLN-quantized FFN input** (`PIKA_FP8_PREQUANT=1`: norm2's AdaLN kernel writes per-row E4M3
+  + scale bytes, `adaln_quant` `int8_out`; `fp8_linear_v2(prequantized=True)` only loads them):
+  correct (downstream bit-identical), but net slower, 2.204 vs 2.150 ms for AdaLN + FFN at 4,736
+  rows (the AdaLN pays 0.12 ms, the FFN saves 0.055: its own quantize overlaps its matmuls).
+  Off by default.
 
 ## What the port does
 
@@ -103,13 +155,17 @@ the Pika class to the MiniMax-H3 profile.
 
 | Path | |
 |---|---|
-| `plugin/sglang-neuron-pika-h3-flex.patch` | The change against sglang-neuron. It applies to both the v0.1.0 image's plugin (`20433da`) and GitHub main `4e24326` (their MiniMax-H3 code is identical). Adds `pika_h3_flex.py`, `pika_h3_flex_ref2va.py`, `tools/pika_h3_flex_tree.py` and `tests/test_pika_h3_flex.py`; changes `encoders.py` (video blocks, CP pipeline), `minimax_h3_transformer.py` (ring limit), the pipeline glue |
+| `plugin/sglang-neuron-pika-h3-flex.patch` | The change against the v0.1.0 image's plugin (also applies to GitHub main `4e24326`, whose MiniMax-H3 code is identical). Adds `pika_h3_flex.py`, `pika_h3_flex_ref2va.py`, `video_save.py`, `tools/pika_h3_flex_tree.py`, `tests/test_pika_h3_flex.py`, `tests/test_fp8_linear.py`; changes `encoders.py` (video blocks, CP pipeline), `minimax_h3_transformer.py` (ring limit, FP8 FFN, debug probe), `quantization/fp8_linear.py` (v2 kernel), `quantization/adaln_kernels.py` + `kernels/flux/adaln_quant.py` (ROW-quant output), the distributed VAE (phase timers), the pipeline glue (x264 preset, stage-side MP4 save). See *Validation status* |
 | `Dockerfile` | The image + ffmpeg (`sglang-neuron-pika:v0.1.0`), needed for ref2va media |
 | `bench_h3.py` | `DiffGenerator` benchmark (t2va/fl2va/ref2va `--ref video=file://...`, per-stage metrics as JSON) |
 | `tools/check_sinc_resample.py` | The soundtrack resampler vs torchaudio (bit-exact) |
 | `tools/video_compare.py`, `tools/psnr.py`, `tools/audio_corr.py` | Video PSNR/SSIM between outputs, frames vs a keyframe, soundtrack 50 ms envelope correlation |
 | `tools/frames.py`, `tools/grid.py` | Dump frames as PNG, build the `results/*_grid.jpg` thumbnails |
 | `tools/memmon.sh`, `tools/prof_fp8.py` | Host memory per worker; compile one FP8 kernel call for `neuron-profile` |
+| `tools/prof_ffn.py`, `tools/fp8_v2_check.py`, `tools/fp8_pq_check.py` | One DiT FFN compiled as one graph per variant (for `neuron-explorer`); `fp8_linear_v2` vs v1 and host references; AdaLN-ROW -> prequantized FFN |
+| `tools/nkilib_fp8_mlp.py` | nkilib's fused MLP, BF16 vs `QuantizationType.ROW` (the FP8 one does not run on trn2 with a BF16 input) |
+| `tools/ring_sweep.py` | The ring-attention kernel on the production 64-rank CP rings vs an fp32 reference (`RING_IMPL=plugin|nkilib`, `GAIN_BLOCK`, `NUM_PAD`) |
+| `tools/vae_tile_prof.py` | One VAE decode tile compiled alone, for `neuron-explorer` |
 | `run_container.sh` | Run the SGLang-Neuron image with devices, models, cache and (optionally) the patched plugin mounted |
 | `results/` | Benchmark JSON and frame grids |
 
@@ -264,15 +320,31 @@ PSNR over 4 seeds (better on 3, worse on 1), for 2% more denoise time. trn2's PE
 matmul (`nki.isa` accepts FP8/BF16/FP16/TF32/FP32), so ConvRot's INT8 path is not available.
 v2 keeps the rotation option (`fp8_rotation`), not measured end to end.
 
+## Validation status of the patch
+
+The patch is the scratch plugin repo at `51a67be` (base: the image's plugin). The box was lost
+(2026-11-21) before a final validation run of the patch as one tree. What ran with what:
+
+| Code path | Last run on the device |
+|---|---|
+| Pika t2va 5 s, FP8 FFN v2, `superfast`, stage-side MP4 save | **with the patch's code** (`51a67be`), 5 requests, files pass SGLang's output check |
+| `fp8_linear_v2` + the DiT's FP8 FFN wiring | 4 seeds end to end (`0dffc60` tree), `tools/fp8_v2_check.py` ALL PASS |
+| AdaLN ROW quant (`PIKA_FP8_PREQUANT=1`) | device check only (`tools/fp8_pq_check.py`); off by default |
+| BF16 t2va, fl2va, 10 s, 15 s, base MiniMax-H3 | before the FP8 v2 / attention refactor commits; not re-run on the final tree |
+| ref2va video references | before the residency change; not re-run |
+| **ref2va image references, residency schedule** (`2c05e92`) | **never run** (the unload version ran: `5624d5e`) |
+| `PIKA_RING_PROBE`, `PIKA_VAE_TIMING` (debug, off by default) | VAE timing ran; the ring probe never completed |
+
 ## Known gaps / next steps
 
-1. **ref2va image references** (2048-px short edge each, ~7k rows + ~7k vision tokens): the
-   DiT NEFF failed to load beside the encode-phase NEFFs (device memory, not host). Fixed by
-   `unload_neffs` (*Memory*, item 4); the end-to-end run is pending. Longer references are untested.
-2. **BF16 merge precision**: merging into BF16 weights loses 12–57% of the adapter update by norm
+1. **ref2va image references**: the residency schedule (*Memory* 4) needs its end-to-end run; the
+   unload version is correct but reload-bound (2,445 s/request). Longer references are untested.
+2. **Ring attention at 15 s** (*Memory* 2): root cause still open; worth ~7% of a long request's
+   denoise.
+3. **BF16 merge precision**: merging into BF16 weights loses 12–57% of the adapter update by norm
    (cosine 0.84–0.999 to the exact update, measured per module on blocks 0/25/49). That error is
    ~0.1% of the weight, the same size as BF16 rounding of the base weights. SGLang's CUDA Pika
    path defaults to unmerged LoRA for this reason. Outputs here look clean (see `results/`).
    An unmerged path would cost ~+10% DiT FLOPs and would lose the fused MLP kernel for `ff.net.2`.
-3. Pika's `tokenizer/` and `processor/` are a transformers-5 repackaging ("behavior unchanged")
+4. Pika's `tokenizer/` and `processor/` are a transformers-5 repackaging ("behavior unchanged")
    that the image's transformers does not read. The tree links MiniMax-H3's instead.
