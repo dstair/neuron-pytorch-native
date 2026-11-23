@@ -27,6 +27,8 @@ def main():
     ap.add_argument("--ref", action="append", default=[],
                     help="ref2va reference TYPE=URI (type image|video|audio), in order; repeatable")
     ap.add_argument("--prompt", default=PROMPT)
+    ap.add_argument("--num-gpus", type=int, default=64, help="ranks (logical cores): 64 on a trn2.48xl, 4 on a 3xl")
+    ap.add_argument("--tp-size", type=int, default=8, help="TP degree; CP = num-gpus / tp-size")
     ap.add_argument("--pipeline-config", default=None,
                     help='JSON, e.g. {"transformer_overrides": {"fp8_ffn": true}}')
     ap.add_argument("--x264-preset", default=None, help="SGLang's x264_preset (default: its 'fast')")
@@ -58,7 +60,7 @@ def main():
     extra = {}
     if args.pipeline_config:
         extra["pipeline_config"] = json.loads(args.pipeline_config)
-    gen = DiffGenerator.from_pretrained(model_path=args.model, num_gpus=64, tp_size=8, **extra)
+    gen = DiffGenerator.from_pretrained(model_path=args.model, num_gpus=args.num_gpus, tp_size=args.tp_size, **extra)
     print(f"BENCH load {time.perf_counter() - t0:.1f}s", flush=True)
     results = []
     seeds = [int(v) for v in args.seeds.split(",")] if args.seeds else None

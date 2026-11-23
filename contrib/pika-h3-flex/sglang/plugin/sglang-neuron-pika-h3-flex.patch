@@ -133,7 +133,7 @@ index dcb6eae..1626acc 100644
  
  def _collapse_shape_major_dimensions(shape: tuple[int, ...]) -> tuple[int, int]:
 diff --git a/sglang_neuron/diffusion/minimax_h3_pipeline.py b/sglang_neuron/diffusion/minimax_h3_pipeline.py
-index f86b063..d532895 100644
+index f86b063..fa33c85 100644
 --- a/sglang_neuron/diffusion/minimax_h3_pipeline.py
 +++ b/sglang_neuron/diffusion/minimax_h3_pipeline.py
 @@ -70,15 +70,17 @@ class NeuronMiniMaxH3SamplingParams(MiniMaxH3SamplingParams):
@@ -365,7 +365,7 @@ index f86b063..d532895 100644
              time.perf_counter() - t0,
              tp,
              cp,
-@@ -308,3 +430,95 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
+@@ -308,3 +430,99 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
          self.add_stage(
              NeuronMiniMaxH3Stage(self.modules["neuron_minimax_h3"]), "neuron_minimax_h3_stage"
          )
@@ -387,6 +387,9 @@ index f86b063..d532895 100644
 +    """
 +
 +    adapter_path: str | None = None
++    # ``NeuronPikaH3FlexModel.RESIDENCY_KEYS``: when weights wait on the host, e.g. on a
++    # trn2.3xlarge {"park_vae_at_load": true, "park_text_encoder_above_rows": 0}.
++    residency: dict = field(default_factory=dict)
 +
 +
 +@dataclass
@@ -450,6 +453,7 @@ index f86b063..d532895 100644
 +        return model_cls(
 +            model_path,
 +            adapter_path=getattr(config, "adapter_path", None),
++            residency=getattr(config, "residency", None),
 +            dtype=torch.bfloat16,
 +            vae_patch_parallel_size=world,
 +            model_config=config.transformer_overrides,
@@ -888,7 +892,7 @@ index fdb0b46..dd78f62 100644
 +        dist.broadcast(result, src=ranks[last], group=cpu_group, async_op=True).wait(timeout)
 +        return from_wire(result)
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
-index f058909..3dd190e 100644
+index f058909..d8991f9 100644
 --- a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
 +++ b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
 @@ -7,6 +7,7 @@ rank's CP slice of the packed sequence, 1/TP of it per rank under ``tp_sequence_
@@ -923,7 +927,7 @@ index f058909..3dd190e 100644
  
  _FP32_MODULES = frozenset(DiffusersMiniMaxH3Transformer3DModel._keep_in_fp32_modules)
  
-@@ -90,6 +108,14 @@ class MiniMaxH3Config:
+@@ -90,6 +108,22 @@ class MiniMaxH3Config:
      tp_sequence_parallel: bool = True
      # Reuse a schedule's block_modulations across requests (NeuronMiniMaxH3Model.denoise).
      adaln_cache: bool = True
@@ -935,10 +939,18 @@ index f058909..3dd190e 100644
 +    fp8_ffn: bool = False
 +    fp8_rotation: bool = False
 +    fp8_skip_blocks: tuple = ()
++    # The same for the attention projections: fused Q/K/V and the out-projection (``fp8_attn``),
++    # in the blocks the FFN's ``fp8_skip_blocks`` does not list; the text refiner stays BF16.
++    fp8_attn: bool = False
++    # The 50 blocks' AdaLN projections (26 GB BF16, 96768 x 2688 each) as a host table of their
++    # outputs at a fixed set of timestep values (``build_adaln_table``), computed once at load:
++    # the projection weights never reach the device and ``block_modulations`` only looks rows up.
++    # For fixed schedules (Pika's knots); a timestep outside the table is an error.
++    adaln_table: bool = False
  
      def __post_init__(self):
          assert 2 * MINIMAX_H3_MODALITY_NUM * self.rope_freq_dim <= self.attention_head_dim
-@@ -119,6 +145,41 @@ class MiniMaxH3SwiGLU(nn.Module):
+@@ -119,6 +153,41 @@ class MiniMaxH3SwiGLU(nn.Module):
          self.down_proj_weight = nn.Parameter(torch.empty(inner_per_rank, dim))
          set_weight_loader(self.down_proj_weight, row_weight_loader(inner_per_rank, tp_size))
  
@@ -980,7 +992,7 @@ index f058909..3dd190e 100644
      def forward(self, x: torch.Tensor, sp_lengths: tuple[int, int] | None = None) -> torch.Tensor:
          # SP: rows are independent, so the padded gathered rows go through untrimmed.
          if sp_lengths is not None:
-@@ -126,6 +187,9 @@ class MiniMaxH3SwiGLU(nn.Module):
+@@ -126,6 +195,9 @@ class MiniMaxH3SwiGLU(nn.Module):
          shape = x.shape
          x = x.reshape(-1, shape[-1])
          num_rows = x.shape[0]
@@ -990,13 +1002,54 @@ index f058909..3dd190e 100644
          # The mlp CTE kernel splits the rows over the LNC cores and fails validation when they do
          # not divide, which its eligibility check misses (the refiner's and an unsplit
          # sequence's rows can be odd). Pad, then drop the pad rows.
-@@ -196,12 +260,31 @@ class MiniMaxH3Attention(nn.Module):
+@@ -196,12 +268,72 @@ class MiniMaxH3Attention(nn.Module):
  
          self.scale = 1.0 / (head_dim**0.5)
          self.ring_bound_holds = True
 +        self.ring_probe_on = False
 +        if _RING_PROBE:
 +            self.register_buffer("ring_probe", torch.zeros(3), persistent=False)
++
++    fp8 = False
++
++    @torch.no_grad()
++    def quantize_fp8(self, rotate: bool) -> None:
++        """Pack Q/K/V (fused, ``[dim, 3 * inner]``) and the out-projection (``[inner, dim]``) for
++        ``fp8_linear_v2`` on the host, before ``.to``, and free the BF16 weights."""
++        from sglang_neuron.diffusion.quantization.fp8_linear import hadamard_tile, pack_weight
++
++        qkv = self.qkv_proj_weight.detach().cpu().float()
++        out = self.o_proj_weight.detach().cpu().float()
++        self._qkv_n, self._out_n = qkv.shape[1], out.shape[1]
++        packed, scales = pack_weight(qkv, rotate=rotate)
++        self.register_buffer("fp8_qkv", packed)
++        self.register_buffer("fp8_qkv_scales", scales)
++        packed, scales = pack_weight(out, rotate=rotate)
++        self.register_buffer("fp8_out", packed)
++        self.register_buffer("fp8_out_scales", scales)
++        self.register_buffer("fp8_hadamard", hadamard_tile() if rotate else None)
++        del self.qkv_proj_weight, self.o_proj_weight
++        self.fp8 = True
++
++    def _qkv(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        if not self.fp8:
++            return torch.matmul(hidden_states, self.qkv_proj_weight)
++        from sglang_neuron.diffusion.quantization.fp8_linear import fp8_linear_v2
++
++        rows = hidden_states.reshape(-1, hidden_states.shape[-1])
++        out = fp8_linear_v2(rows, self.fp8_qkv, self.fp8_qkv_scales, self.fp8_hadamard, self._qkv_n)
++        return out.reshape(*hidden_states.shape[:-1], self._qkv_n)
++
++    def _out(self, attn: torch.Tensor) -> torch.Tensor:
++        """The out-projection of d-major ``[B, N, D, S]`` attention output, ``[B, S, dim]``."""
++        if not self.fp8:
++            return o_proj(attn, self.o_proj_weight, self.o_proj_bias)
++        from sglang_neuron.diffusion.quantization.fp8_linear import fp8_linear_v2
++
++        B, N, D, S = attn.shape
++        rows = attn.reshape(B, N * D, S).transpose(1, 2).reshape(B * S, N * D)
++        out = fp8_linear_v2(rows, self.fp8_out, self.fp8_out_scales, self.fp8_hadamard, self._out_n)
++        return out.reshape(B, S, self._out_n)
  
      def update_ring_bound(self) -> None:
          g_q = self.norm_q.weight.detach().to("cpu", torch.float32).abs().max()
@@ -1022,7 +1075,16 @@ index f058909..3dd190e 100644
      def forward(
          self,
          hidden_states: torch.Tensor,
-@@ -231,29 +314,20 @@ class MiniMaxH3Attention(nn.Module):
+@@ -217,7 +349,7 @@ class MiniMaxH3Attention(nn.Module):
+             )
+         # A matmul: the fused width (3 x 7168 / TP) does not fit vn.functional.qkv_proj's NKI
+         # kernel in SBUF at any TP size the 56 heads allow on 64 cores.
+-        qkv = torch.matmul(hidden_states, self.qkv_proj_weight)
++        qkv = self._qkv(hidden_states)
+         q, k, v = (
+             t.unflatten(2, (self.num_heads, self.head_dim))
+             for t in torch.tensor_split(qkv, self.qkv_split, dim=-1)
+@@ -231,31 +363,24 @@ class MiniMaxH3Attention(nn.Module):
              q = _apply_rotary_emb(q, cos, sin)
              k = _apply_rotary_emb(k, cos, sin)
  
@@ -1042,7 +1104,9 @@ index f058909..3dd190e 100644
 +        # Both paths return d-major [B, N, D, S], the layout o_proj takes. The row count is static
 +        # per graph, so this picks one path per compiled shape.
 +        probe = self.ring_probe_on and self.ring_bound_holds and self.cp_size > 1
-+        if self.ring_bound_holds and k.shape[1] <= _RING_MAX_LOCAL_ROWS and not probe:
++        # No CP group (cp = 1, or the text refiner): local attention over the whole sequence.
++        ring = self.cp_size > 1 and self.ring_bound_holds and k.shape[1] <= _RING_MAX_LOCAL_ROWS
++        if ring and not probe:
 +            attn = self._ring(q, k, v, kv_valid, num_pad)
          else:
 -            # Keys are rotated before the gather. Token-major, the pad rows end the gathered
@@ -1054,6 +1118,8 @@ index f058909..3dd190e 100644
 -                k, v = k[:, :-num_pad], v[:, :-num_pad]
 -            q, k, v = (t.transpose(1, 2) for t in (q, k, v))
 -            attn = nki_attention(q, k, v, self.scale)
+-
+-        out = o_proj(attn, self.o_proj_weight, self.o_proj_bias)
 +            attn = self._gathered(q, k, v, num_pad)
 +            if probe:
 +                ring = self._ring(q, k, v, kv_valid, num_pad).float()
@@ -1062,10 +1128,12 @@ index f058909..3dd190e 100644
 +                diff = torch.where(finite, (ring - gathered).abs(), torch.zeros_like(ring))
 +                stats = torch.stack([(~finite).sum().float(), diff.max(), gathered.abs().max()])
 +                self.ring_probe.copy_(torch.maximum(self.ring_probe, stats))
- 
-         out = o_proj(attn, self.o_proj_weight, self.o_proj_bias)
++
++        out = self._out(attn)
          if sp_lengths is not None:
-@@ -416,6 +490,8 @@ class MiniMaxH3Block(nn.Module):
+             return sp_exit(out, self.tp_group, self.tp_size, True, sp_lengths[1])
+         return sp_exit(out, self.tp_group, self.tp_size, False)
+@@ -416,6 +541,8 @@ class MiniMaxH3Block(nn.Module):
              row_indices=adaln_indices,
          )
          attn_out = self.attn(h, rotary_emb, kv_valid, num_pad, sp_lengths)
@@ -1074,7 +1142,7 @@ index f058909..3dd190e 100644
          hidden_states, h = adaln_modulate(
              attn_out,
              self._mul(self.norm2, scale_mlp),
-@@ -425,6 +501,7 @@ class MiniMaxH3Block(nn.Module):
+@@ -425,6 +552,7 @@ class MiniMaxH3Block(nn.Module):
              residual=hidden_states,
              gate=gate_msa,
              row_indices=adaln_indices,
@@ -1082,7 +1150,7 @@ index f058909..3dd190e 100644
          )
          ff_out = self.ff(h, sp_lengths)
          gate_mlp = gate_mlp.index_select(0, adaln_indices)
-@@ -516,6 +593,9 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -516,6 +644,9 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          self.transformer_blocks = nn.ModuleList(
              [MiniMaxH3Block(cfg) for _ in range(cfg.num_layers)]
          )
@@ -1092,7 +1160,92 @@ index f058909..3dd190e 100644
  
          self.norm_out = MiniMaxH3AdaLayerNormOut(
              hidden_size=dim, time_embed_dim=cfg.time_embed_dim, eps=cfg.final_norm_eps
-@@ -679,6 +759,26 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -652,7 +783,11 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+         corrupts the result (NaN, no error). One tensor per block: slicing one tensor inside
+         the DiT graph gives each block its own offsets, so the blocks do not share one compiled
+         body and the NEFF grows ~10x, past what fits in HBM next to the VAE.
++
++        With ``adaln_table`` the rows come from the host table instead (``_table_modulations``).
+         """
++        if self.config.adaln_table:
++            return self._table_modulations(timestep)
+         temb = self.time_proj(timestep)
+         temb = self.time_embedder(temb.to(self.time_embedder.linear_1.weight.dtype))
+         adalns = [block.adaln_proj for block in self.transformer_blocks]
+@@ -664,10 +799,71 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+         # Own buffers, not views of one.
+         return tuple(per_block[:, index].contiguous() for index in range(len(adalns)))
+ 
++    @torch.no_grad()
++    def build_adaln_table(self, timestep_values) -> int:
++        """Every block's gathered AdaLN projection at each of ``timestep_values`` (scalars, as the
++        DiT's ``timestep`` entries hold them), on the host, then free the projection weights.
++
++        Called after the checkpoint load and before ``.to``, on every rank of a replica: each
++        rank projects with its column shard and the shards are gathered over the TP and CP
++        groups' Gloo twins, so every rank holds the whole table (0.33 GB at 34 values). The rows
++        are ``block_modulations``' rows for the same timestep, computed on the host: the same
++        BF16 projection, so equal up to the matmul's accumulation order. Returns the table's
++        number of values.
++        """
++        # Keyed by the float32 value: the DiT's ``timestep`` is float32.
++        values = sorted(set(torch.tensor([float(v) for v in timestep_values], dtype=torch.float32).tolist()))
++        if not values:
++            raise ValueError("adaln_table needs at least one timestep value")
++        timestep = torch.tensor(values, dtype=torch.float32)
++        temb = self.time_proj(timestep)
++        temb = self.time_embedder(temb.to(self.time_embedder.linear_1.weight.dtype))
++        adalns = [block.adaln_proj for block in self.transformer_blocks]
++        local = torch.cat([adaln.local(temb) for adaln in adalns], dim=-1)
++        num_shards = adalns[0].num_shards
++        if num_shards > 1:
++            gathered = local
++            for coord in (adalns[0].tp_coord, adalns[0].cp_coord):
++                if coord.world_size > 1:
++                    parts = [torch.empty_like(gathered) for _ in range(coord.world_size)]
++                    torch.distributed.all_gather(parts, gathered.contiguous(), group=coord.cpu_group)
++                    # An eager collective returns the parts in ascending global rank; the shard
++                    # index follows the group's declared order (``rank_in_group``).
++                    ascending = sorted(coord.ranks)
++                    parts = [parts[ascending.index(rank)] for rank in coord.ranks]
++                    gathered = torch.cat(parts, dim=0)
++            per_block = _regroup_block_columns(gathered, num_shards, len(adalns))
++        else:
++            per_block = tuple(local.reshape(local.shape[0], len(adalns), -1).unbind(1))
++        # (values, blocks, 6 * MOD * dim), contiguous per value and block.
++        self.adaln_table_values = values
++        self.adaln_table_rows = torch.stack(per_block, dim=1).contiguous()
++        for adaln in adalns:
++            del adaln.weight, adaln.bias
++        return len(values)
++
++    def _table_modulations(self, timestep: torch.Tensor) -> tuple[torch.Tensor, ...]:
++        """``block_modulations(timestep)`` from the host table, on ``timestep``'s device."""
++        values = getattr(self, "adaln_table_values", None)
++        if values is None:
++            raise RuntimeError("adaln_table is set but build_adaln_table has not run")
++        index = {value: i for i, value in enumerate(values)}
++        wanted = [float(v) for v in timestep.detach().float().cpu().tolist()]
++        missing = [v for v in wanted if v not in index]
++        if missing:
++            raise ValueError(
++                f"timesteps {missing} are not in the AdaLN table ({len(values)} values): the "
++                "table covers the schedules the model was loaded for"
++            )
++        rows = self.adaln_table_rows[[index[v] for v in wanted]]
++        return tuple(rows[:, block].contiguous().to(timestep.device) for block in range(rows.shape[1]))
++
+     def compile(self, *args, **kwargs):
+         """``nn.Module.compile``, plus ``block_modulations`` as its own ``<model_name>_adaln``
+-        graph, whose outputs callers pass to ``forward``."""
++        graph, whose outputs callers pass to ``forward`` (not with ``adaln_table``: a lookup)."""
+         super().compile(*args, **kwargs)
++        if self.config.adaln_table:
++            return
+         kwargs = dict(kwargs)
+         options = kwargs.pop("options", None) or {}
+         model_name = options.get("model_name", "minimax_h3_transformer")
+@@ -679,6 +875,30 @@ class MiniMaxH3Transformer3DModel(nn.Module):
              **kwargs,
          )
  
@@ -1100,16 +1253,20 @@ index f058909..3dd190e 100644
 +        """Apply the config's FP8 FFN to the DiT blocks (after the weights are final, e.g. a merged
 +        adapter, and before ``.to``). Returns the number of FFNs quantized."""
 +        cfg = self.config
-+        if not cfg.fp8_ffn:
++        if not (cfg.fp8_ffn or cfg.fp8_attn):
 +            return 0
 +        skip = {int(i) for i in cfg.fp8_skip_blocks}
 +        count = 0
 +        for index, block in enumerate(self.transformer_blocks):
 +            if index not in skip:
-+                block.ff.quantize_fp8(rotate=cfg.fp8_rotation)
++                if cfg.fp8_ffn:
++                    block.ff.quantize_fp8(rotate=cfg.fp8_rotation)
++                if cfg.fp8_attn:
++                    block.attn.quantize_fp8(rotate=cfg.fp8_rotation)
 +                count += 1
 +        logger.info(
-+            "FP8 W8A8 FFN in %d/%d DiT blocks (rotation %s)",
++            "FP8 W8A8 %s in %d/%d DiT blocks (rotation %s)",
++            "+".join(name for name, on in (("FFN", cfg.fp8_ffn), ("attention", cfg.fp8_attn)) if on),
 +            count,
 +            len(self.transformer_blocks),
 +            "ConvRot-256" if cfg.fp8_rotation else "off",
@@ -1119,7 +1276,7 @@ index f058909..3dd190e 100644
      def load_weights(
          self,
          model_name_or_path: str,
-@@ -728,3 +828,16 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -728,3 +948,16 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          exact = [i for i, b in enumerate(self.transformer_blocks) if not b.attn.ring_bound_holds]
          if self.cp_size > 1 and exact:
              logger.info("Blocks %s attend over gathered K/V: the ring bound does not hold.", exact)
@@ -1137,7 +1294,7 @@ index f058909..3dd190e 100644
 +                rows.append((index, values))
 +    return rows
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/neuron_minimax_h3.py b/sglang_neuron/diffusion/models/minimax_h3/neuron_minimax_h3.py
-index d36c616..5ce7012 100644
+index d36c616..e0e52d8 100644
 --- a/sglang_neuron/diffusion/models/minimax_h3/neuron_minimax_h3.py
 +++ b/sglang_neuron/diffusion/models/minimax_h3/neuron_minimax_h3.py
 @@ -56,7 +56,11 @@ from sglang_neuron.diffusion.models.minimax_h3.encoders import (
@@ -1177,24 +1334,49 @@ index d36c616..5ce7012 100644
          )
  
          cfg = DiffusersMiniMaxH3Transformer3DModel.load_config(
-@@ -317,11 +329,16 @@ class NeuronMiniMaxH3Model(nn.Module):
+@@ -312,15 +324,41 @@ class NeuronMiniMaxH3Model(nn.Module):
+                 module.to(*args, **kwargs)
+         return self
+ 
++    # Move each component to the device as soon as it is loaded (``_place``) rather than all of
++    # them after the last load: the host then holds one component's shard a rank at a time, not
++    # the whole replica (4 ranks x ~35 GB would not fit a trn2.3xlarge's 124 GB).
++    place_after_load = False
++
+     def load_weights(self):
+         """Load the conditioner, DiT and VAE weights."""
          model_path = self.model_path
          self.text_encoder.load_weights(model_path)
++        self._place("text_encoder")
          self.transformer.load_weights(os.path.join(model_path, "transformer"))
 +        self._finish_transformer()
++        self._place("transformer")
          if self.vae is not None:
              self.vae.load_weights(os.path.join(model_path, "vae"))
++            self._place("vae")
          if self.audio_vae is not None:
              self.audio_vae.load_weights(os.path.join(model_path, "audio_vae"))
- 
++            self._place("audio_vae")
++
++    def _place(self, name: str) -> None:
++        """After ``name``'s load, with ``place_after_load``: move it to the device and return the
++        freed host heap."""
++        if not self.place_after_load:
++            return
++        module = getattr(self, name)
++        if module is not None:
++            module.to(self.device)
++            from sglang_neuron.diffusion.models.minimax_h3.pika_h3_flex import trim_host_memory
++
++            trim_host_memory()
++
 +    def _finish_transformer(self) -> None:
 +        """After the DiT's checkpoint load, before ``.to``: its FP8 packing, when configured."""
 +        self.transformer.quantize_fp8()
-+
+ 
      @property
      def processor(self) -> Qwen3VLProcessor:
-         """The conditioner's processor, for the keyframes' vision inputs."""
-@@ -345,6 +362,10 @@ class NeuronMiniMaxH3Model(nn.Module):
+@@ -345,6 +383,10 @@ class NeuronMiniMaxH3Model(nn.Module):
          options["compiler_args"] = VAE_COMPILER_ARGS
          # Decoder tiles use one fixed spatial shape.
          kwargs.setdefault("fullgraph", True)
@@ -1207,10 +1389,10 @@ index d36c616..5ce7012 100644
  
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py
 new file mode 100644
-index 0000000..8f71a4e
+index 0000000..4bd3141
 --- /dev/null
 +++ b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py
-@@ -0,0 +1,661 @@
+@@ -0,0 +1,741 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Pika H3 Flex (``Pika-Labs/Pika-H3-Flex``) t2va and fl2va on Neuron.
 +
@@ -1549,8 +1731,27 @@ index 0000000..8f71a4e
 +    # runs, and from then on the VAE's wait there while the text encoder runs (ref2va: see
 +    # ``NeuronPikaH3FlexRef2VAModel``). Every NEFF stays loaded; only the weights move.
 +    park_text_encoder_above_rows: int | None = None
++    # The VAE's weights start on the host (``_place``): with the BF16 text encoder, the DiT and
++    # the VAE together past one HBM (a trn2.3xlarge at TP4); the first text encode then needs no
++    # swap, and the VAE moves in for the keyframe encodes, the DiT and the decode.
++    park_vae_at_load = False
++    place_after_load = True
++    # ``residency`` (``--pipeline-config``) may override these.
++    RESIDENCY_KEYS = (
++        "park_above_rows",
++        "park_vae_above_rows",
++        "unload_neffs_above_rows",
++        "park_text_encoder_above_rows",
++        "park_vae_at_load",
++    )
 +
-+    def __init__(self, model_path: str, *, adapter_path: str | None = None, **kwargs):
++    def __init__(
++        self, model_path: str, *, adapter_path: str | None = None, residency: dict | None = None, **kwargs
++    ):
++        for key, value in (residency or {}).items():
++            if key not in self.RESIDENCY_KEYS:
++                raise ValueError(f"unknown Pika residency option {key!r} (one of {self.RESIDENCY_KEYS})")
++            setattr(self, key, value)
 +        super().__init__(model_path, **kwargs)
 +        self.adapter_path = adapter_path or os.path.join(model_path, PIKA_FL2VA_ADAPTER)
 +        if not os.path.isfile(self.adapter_path):
@@ -1598,6 +1799,67 @@ index 0000000..8f71a4e
 +        self._adaln_cache = None
 +        logger.info("Pika H3 Flex: merged %s into %d DiT blocks", self.adapter_path, updated)
 +        super()._finish_transformer()
++        if self.transformer.config.adaln_table:
++            count = self.transformer.build_adaln_table(self.adaln_table_timesteps())
++            trim_host_memory()
++            if self.is_output_rank:
++                logger.info(
++                    "Pika H3 Flex: AdaLN table of %d timesteps (%.2f GB a rank); the projections stay off the device",
++                    count, self.transformer.adaln_table_rows.nbytes / 2**30,
++                )
++
++    def adaln_table_timesteps(self) -> list[float]:
++        """Every DiT ``timestep`` entry Pika's schedules feed it (``denoise``): video, audio and the
++        conditioning rows' entries at every step of every step count, and ref2va's clean
++        reference audio (1). Computed by the same code, so the floats match exactly."""
++        values = {1.0}
++        for num_steps in sorted(PIKA_STEP_KNOTS):
++            sigmas = [knot / 1000.0 for knot in pika_knots(num_steps)]
++            self.scheduler.set_timesteps(sigmas=sigmas)
++            self.audio_scheduler.set_timesteps(sigmas=sigmas)
++            for conditioned in (False, True):
++                for timestep in self._step_timesteps(conditioned):
++                    values.update(float(v) for v in timestep.cpu().tolist())
++        return sorted(values)
++
++    def _place(self, name: str) -> None:
++        """``park_vae_at_load``: the VAE's buffers go to the device and its parameters to their
++        host copy (``_park``), so ``_unpark`` brings it in whole. Everything else as the base."""
++        if name == "vae" and self.park_vae_at_load and self.vae is not None:
++            for module in self.vae.modules():
++                for key, buffer in module._buffers.items():
++                    if buffer is not None:
++                        module._buffers[key] = buffer.to(self.device)
++            self._park("vae")
++            trim_host_memory()
++            return
++        super()._place(name)
++
++    def to(self, *args, **kwargs):
++        """The base's ``to``, leaving parked modules on their host copies."""
++        for name in ("text_encoder", "transformer", "vae", "audio_vae"):
++            module = getattr(self, name)
++            if module is not None and name not in self._parked:
++                module.to(*args, **kwargs)
++        return self
++
++    def encode_prompt(self, *args, **kwargs):
++        """The text encode with its weights on the device: after a request that parked them for
++        its DiT, they come back first (and the VAE's step out, beside a long DiT's NEFF), then the
++        VAE's return for the keyframe encodes and the DiT."""
++        if "text_encoder" in self._parked:
++            if self._long_dit_resident:
++                self._park("vae")
++            self._unpark("text_encoder")
++        try:
++            return super().encode_prompt(*args, **kwargs)
++        finally:
++            if self.park_text_encoder_above_rows == 0:
++                # Every request parks it (the row count is not known yet): before the VAE
++                # returns, which on a trn2.3xlarge does not fit beside the BF16 text encoder.
++                self._park("text_encoder")
++                self._long_dit_resident = True
++            self._unpark("vae")
 +
 +    def compile_denoise_update(self, *args, **kwargs):
 +        """Compile ``renoise_update``: eager device ops each launch a graph of their own."""
@@ -3408,6 +3670,175 @@ index 0000000..02d0093
 +            index += 1
 +    if index != num_frames:
 +        raise RuntimeError(f"muxed {index} frames, expected {num_frames}")
+diff --git a/tests/test_adaln_table.py b/tests/test_adaln_table.py
+new file mode 100644
+index 0000000..0fe9497
+--- /dev/null
++++ b/tests/test_adaln_table.py
+@@ -0,0 +1,163 @@
++# SPDX-License-Identifier: Apache-2.0
++"""CPU checks of the DiT's AdaLN table (``MiniMaxH3Config.adaln_table``).
++
++- ``build_adaln_table`` on TP column shards, gathered over a real two-rank Gloo group (in both
++  declared rank orders), equals the dense projection ``silu(temb) @ W + b`` of every block, and
++  ``block_modulations`` reads exactly those rows for a timestep vector.
++- ``NeuronPikaH3FlexModel.adaln_table_timesteps`` covers every timestep entry Pika's schedules
++  feed the DiT (2, 3 and 6 steps, with and without conditioning rows, ref2va's clean audio).
++
++Run with ``TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest tests/test_adaln_table.py``.
++"""
++
++import os
++import socket
++from types import SimpleNamespace
++
++import pytest
++import torch
++import torch.distributed as dist
++import torch.multiprocessing as mp
++
++from sglang_neuron.diffusion.models.minimax_h3 import minimax_h3_transformer as mt
++from sglang_neuron.diffusion.models.minimax_h3 import pika_h3_flex
++from sglang_neuron.diffusion.models.minimax_h3.neuron_minimax_h3 import NeuronMiniMaxH3Model
++
++CONFIG = dict(
++    num_attention_heads=2,
++    attention_head_dim=128,
++    hidden_size=64,
++    num_layers=3,
++    num_refiner_layers=1,
++    ffn_dim=128,
++    text_dim=16,
++    time_embed_hidden_dim=64,
++    time_embed_dim=32,
++    adaln_table=True,
++)
++VALUES = [0.0, 0.04, 0.25, 0.5, 0.999, 1.0]
++
++
++def _coord(ranks, rank):
++    return SimpleNamespace(
++        world_size=len(ranks),
++        ranks=list(ranks),
++        rank_in_group=list(ranks).index(rank),
++        cpu_group=dist.group.WORLD if len(ranks) > 1 else None,
++        device_group=None,
++    )
++
++
++def _build(monkeypatch, tp_ranks, rank):
++    tp = _coord(tp_ranks, rank)
++    cp = _coord([rank], rank)
++    monkeypatch.setattr(mt, "get_tp_group", lambda: tp)
++    monkeypatch.setattr(mt, "get_cp_group", lambda: cp)
++    monkeypatch.setattr(mt, "get_tensor_model_parallel_world_size", lambda: tp.world_size)
++    monkeypatch.setattr(mt, "get_tensor_model_parallel_rank", lambda: tp.rank_in_group)
++    monkeypatch.setattr(mt, "register_replica_groups", lambda **_: None)
++    model = mt.MiniMaxH3Transformer3DModel(**CONFIG)
++    g = torch.Generator().manual_seed(0)
++    with torch.no_grad():
++        for _, p in sorted(model.named_parameters()):
++            p.copy_(torch.randn(p.shape, generator=g) * 0.05)
++    # Dense AdaLN weights, the same on every rank; each rank keeps its declared shard's columns.
++    out = 6 * CONFIG["hidden_size"] * mt.MINIMAX_H3_MODALITY_NUM
++    dense = []
++    for block in model.transformer_blocks:
++        w = torch.randn(CONFIG["time_embed_dim"], out, generator=g)
++        b = torch.randn(out, generator=g)
++        adaln = block.adaln_proj
++        per = out // adaln.num_shards
++        shard = tp.rank_in_group
++        with torch.no_grad():
++            adaln.weight.copy_(w[:, shard * per : (shard + 1) * per])
++            adaln.bias.copy_(b[shard * per : (shard + 1) * per])
++        dense.append((w, b))
++    return model, dense
++
++
++def _reference(model, dense, values):
++    t = torch.tensor(values, dtype=torch.float32)
++    temb = model.time_embedder(model.time_proj(t).to(model.time_embedder.linear_1.weight.dtype))
++    return [torch.nn.functional.silu(temb) @ w + b for w, b in dense]
++
++
++def _check(model, dense):
++    assert model.build_adaln_table(VALUES[::-1] + [0.5]) == len(VALUES)
++    for block in model.transformer_blocks:
++        assert not hasattr(block.adaln_proj, "weight")
++    want = _reference(model, dense, VALUES)
++    for i, value in enumerate(VALUES):
++        for b, w in enumerate(want):
++            torch.testing.assert_close(model.adaln_table_rows[i, b], w[i], rtol=1e-5, atol=1e-5)
++    # A step's timestep vector (video, audio, conditioning), any order, repeats allowed.
++    step = torch.tensor([0.25, 0.999, 0.25, 1.0])
++    got = model.block_modulations(step)
++    want = _reference(model, dense, step.tolist())
++    assert len(got) == len(want)
++    for g, w in zip(got, want, strict=True):
++        torch.testing.assert_close(g, w, rtol=1e-5, atol=1e-5)
++    with pytest.raises(ValueError, match="not in the AdaLN table"):
++        model.block_modulations(torch.tensor([0.3]))
++
++
++def test_table_single_rank(monkeypatch):
++    model, dense = _build(monkeypatch, [0], 0)
++    _check(model, dense)
++
++
++def _worker(rank, port, declared, errors):
++    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
++    dist.init_process_group("gloo", rank=rank, world_size=2)
++    try:
++        mp_ = pytest.MonkeyPatch()
++        try:
++            model, dense = _build(mp_, declared, rank)
++            _check(model, dense)
++        finally:
++            mp_.undo()
++    except Exception as e:  # noqa: BLE001
++        errors.put(f"rank {rank}: {type(e).__name__}: {e}")
++    finally:
++        dist.destroy_process_group()
++
++
++@pytest.mark.parametrize("declared", [[0, 1], [1, 0]])
++def test_table_gathered_over_tp(declared):
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0))
++        port = s.getsockname()[1]
++    ctx = mp.get_context("spawn")
++    errors = ctx.Queue()
++    procs = [ctx.Process(target=_worker, args=(r, port, declared, errors)) for r in range(2)]
++    for p in procs:
++        p.start()
++    for p in procs:
++        p.join(120)
++    assert all(p.exitcode == 0 for p in procs), [p.exitcode for p in procs]
++    assert errors.empty(), errors.get()
++
++
++def test_timesteps_cover_pika_schedules():
++    fake = SimpleNamespace(
++        scheduler=pika_h3_flex.PikaH3FlexScheduler(shift=pika_h3_flex.PIKA_VIDEO_SHIFT),
++        audio_scheduler=pika_h3_flex.PikaH3FlexScheduler(shift=pika_h3_flex.PIKA_AUDIO_SHIFT),
++        _resize_keyframes=SimpleNamespace(keyframe_noise_aug=0.999),
++        device=torch.device("cpu"),
++    )
++    fake.scheduler.set_shift(pika_h3_flex.PIKA_VIDEO_SHIFT)
++    fake.audio_scheduler.set_shift(pika_h3_flex.PIKA_AUDIO_SHIFT)
++    fake._step_timestep = NeuronMiniMaxH3Model._step_timestep.__get__(fake)
++    fake._step_timesteps = NeuronMiniMaxH3Model._step_timesteps.__get__(fake)
++    values = set(pika_h3_flex.NeuronPikaH3FlexModel.adaln_table_timesteps(fake))
++    # Every entry denoise() builds, by its own code path.
++    for steps in (2, 3, 6):
++        sigmas = [k / 1000.0 for k in pika_h3_flex.pika_knots(steps)]
++        fake.scheduler.set_timesteps(sigmas=sigmas)
++        fake.audio_scheduler.set_timesteps(sigmas=sigmas)
++        for conditioned in (False, True):
++            for t in fake._step_timesteps(conditioned):
++                t = torch.cat([t, torch.ones_like(t[:1])])
++                assert {float(v) for v in t.tolist()} <= values
++    assert len(values) <= 40
 diff --git a/tests/test_fp8_linear.py b/tests/test_fp8_linear.py
 new file mode 100644
 index 0000000..3e42b43
