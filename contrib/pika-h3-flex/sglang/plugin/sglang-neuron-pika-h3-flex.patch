@@ -1,5 +1,5 @@
 diff --git a/sglang_neuron/diffusion/distributed/autoencoders/autoencoder_kl_minimax_h3.py b/sglang_neuron/diffusion/distributed/autoencoders/autoencoder_kl_minimax_h3.py
-index a8760e5..315b529 100644
+index a8760e5..7ffc076 100644
 --- a/sglang_neuron/diffusion/distributed/autoencoders/autoencoder_kl_minimax_h3.py
 +++ b/sglang_neuron/diffusion/distributed/autoencoders/autoencoder_kl_minimax_h3.py
 @@ -456,6 +456,32 @@ class _MiniMaxH3VaeExecutor(TiledVaeExecutor):
@@ -51,15 +51,64 @@ index a8760e5..315b529 100644
  
          # The previous chunk's tail, for the cross-fade.
          previous = ()
-@@ -717,6 +745,7 @@ class DistributedAutoencoderKLMiniMaxH3(NeuronAutoencoderKLMiniMaxH3):
+@@ -717,22 +745,44 @@ class DistributedAutoencoderKLMiniMaxH3(NeuronAutoencoderKLMiniMaxH3):
                  layout[run - num_columns] if run >= num_columns else (rank, 0) for run in runs
              ]
              previous = (executor.gather_slots(tails[0], sources or [(rank, 0)]),)
 +        _vae_mark("gather_tails", rank)
++
++        def finish_slot(slot, chunk, column, column_video, *previous):
++            video = column_video[:, :, : len(head)]
++            if previous and chunk > 0:
++                overlap = previous[0][:, slot].permute(1, 2, 0, 3, 4)[..., : keep_w[column]]
++                video = self._blend(overlap, video, self.frame_overlap, dim=-3)
++            if chunk == num_chunks - 1:
++                video = torch.cat([video, column_video[:, :, len(head) :]], dim=2)
++            frames = frame_fn(video[:, :, : out_frames[chunk]])
++            pad = (0, 0, 0, max_w - keep_w[column], 0, 0, 0, max_frames - out_frames[chunk])
++            return F.pad(frames, pad)
++
++        if runs and executor.merge_per_slot(len(runs)):
++            # One graph per slot, then the stack (see TiledVaeExecutor.merge_per_slot).
++            per_slot = []
++            for slot, (chunk, column) in enumerate(zip(chunks, columns)):
++                key = (
++                    tuple(stitched[slot].shape), len(previous), slot, chunk, column, num_chunks,
++                    tuple(out_frames), len(head), max_w, frame_fn,
++                )
  
-         if runs:
+-        if runs:
++                def one(column_video, *previous, slot=slot, chunk=chunk, column=column):
++                    return finish_slot(slot, chunk, column, column_video, *previous)
++
++                per_slot.append(executor.run_graph("finish_slot", key, one, stitched[slot], *previous))
++            key = (tuple(tuple(block.shape) for block in per_slot), num_slots)
++            blocks = executor.run_graph(
++                "finish_stack", key, lambda *b: stack_slots(list(b), 0).permute(2, 0, 1, 3, 4, 5).contiguous(), *per_slot
++            )
++        elif runs:
  
-@@ -751,6 +780,7 @@ class DistributedAutoencoderKLMiniMaxH3(NeuronAutoencoderKLMiniMaxH3):
+             def finish(*args):
+                 stitched, previous = args[: len(runs)], args[len(runs) :]
+-                blocks = []
+-                for slot, (chunk, column) in enumerate(zip(chunks, columns)):
+-                    video = stitched[slot][:, :, : len(head)]
+-                    if previous and chunk > 0:
+-                        overlap = previous[0][:, slot].permute(1, 2, 0, 3, 4)[..., : keep_w[column]]
+-                        video = self._blend(overlap, video, self.frame_overlap, dim=-3)
+-                    if chunk == num_chunks - 1:
+-                        video = torch.cat([video, stitched[slot][:, :, len(head) :]], dim=2)
+-                    frames = frame_fn(video[:, :, : out_frames[chunk]])
+-                    pad = (0, 0, 0, max_w - keep_w[column], 0, 0, 0, max_frames - out_frames[chunk])
+-                    blocks.append(F.pad(frames, pad))
++                blocks = [
++                    finish_slot(slot, chunk, column, stitched[slot], *previous)
++                    for slot, (chunk, column) in enumerate(zip(chunks, columns))
++                ]
+                 return stack_slots(blocks, 0).permute(2, 0, 1, 3, 4, 5).contiguous()
+ 
+             # The cached graph keeps its first closure: the key names everything finish reads.
+@@ -751,6 +801,7 @@ class DistributedAutoencoderKLMiniMaxH3(NeuronAutoencoderKLMiniMaxH3):
              shape = (max_frames, num_slots, batch, height, max_w, out_channels)
              blocks = torch.zeros(shape, dtype=out_dtype, device=device)
  
@@ -67,7 +116,7 @@ index a8760e5..315b529 100644
          video = None
          if rank == 0:
              video = torch.empty(
-@@ -767,6 +797,8 @@ class DistributedAutoencoderKLMiniMaxH3(NeuronAutoencoderKLMiniMaxH3):
+@@ -767,6 +818,8 @@ class DistributedAutoencoderKLMiniMaxH3(NeuronAutoencoderKLMiniMaxH3):
                      video[:, first : first + end - start].copy_(
                          pieces[c, : end - start].transpose(0, 1)
                      )
@@ -76,7 +125,7 @@ index a8760e5..315b529 100644
          if video is None or self.frame_fn is not None:
              return video
          return video.permute(0, 4, 1, 2, 3)
-@@ -774,6 +806,7 @@ class DistributedAutoencoderKLMiniMaxH3(NeuronAutoencoderKLMiniMaxH3):
+@@ -774,6 +827,7 @@ class DistributedAutoencoderKLMiniMaxH3(NeuronAutoencoderKLMiniMaxH3):
      def _decode(self, z: torch.Tensor) -> torch.Tensor:
          if self._compiled_decoder is None or not self.is_distributed_enabled():
              return super()._decode(z)
@@ -84,6 +133,90 @@ index a8760e5..315b529 100644
          return self.distributed_executor.execute(
              z,
              DistributedOperator(
+diff --git a/sglang_neuron/diffusion/distributed/autoencoders/tiled_vae_executor.py b/sglang_neuron/diffusion/distributed/autoencoders/tiled_vae_executor.py
+index fa68c9b..df73b1e 100644
+--- a/sglang_neuron/diffusion/distributed/autoencoders/tiled_vae_executor.py
++++ b/sglang_neuron/diffusion/distributed/autoencoders/tiled_vae_executor.py
+@@ -61,6 +61,17 @@ class TiledVaeExecutor(NeuronDistributedVaeExecutor):
+     # (None: every rank).
+     tile_ranks: list[int] | None = None
+ 
++    def merge_per_slot(self, num_slots: int) -> bool:
++        """Whether the decode merge runs one graph per column slot rather than one for all of a
++        rank's slots: past 4 slots a rank (a trn2.3xl's 4 ranks hold ~12 each), whose all-slot
++        graphs need more HBM than a core has. ``PIKA_VAE_MERGE_PER_SLOT`` = 1 / 0 forces it."""
++        import os
++
++        forced = os.environ.get("PIKA_VAE_MERGE_PER_SLOT")
++        if forced in ("0", "1"):
++            return forced == "1"
++        return num_slots > 4
++
+     @contextmanager
+     def _sync_errors(self, stage: str):
+         """Agree on local-stage failures over the Gloo error group before the next collective,
+@@ -375,27 +386,42 @@ class TiledVaeExecutor(NeuronDistributedVaeExecutor):
+         if not runs:
+             return None
+ 
+-        def stitch(tiles, index, *left):
++        def stitch_slot(slot, column, tiles, index, *left):
+             tiles = tiles.index_select(4, index)
+-            stitched = []
+-            for slot, column in enumerate(columns):
+-                rows = []
+-                for row in range(num_rows):
+-                    tile = tiles[slot, row]
+-                    if row > 0:
+-                        tile = blend(tiles[slot, row - 1], tile, height_overlaps[row - 1], dim=-2)
+-                    tile = tile[..., : keep_h[row], :]
+-                    if column > 0:
+-                        edge = left[0][:, slot, :, :, tops[row] : tops[row] + keep_h[row]]
+-                        tile = blend(
+-                            edge.permute(1, 2, 0, 3, 4), tile, width_overlaps[column - 1], dim=-1
+-                        )
+-                    rows.append(tile[..., : keep_w[column]])
+-                stitched.append(torch.cat(rows, dim=-2))
+-            return (*stitched, *(epilogue(stitched) if epilogue is not None else ()))
++            rows = []
++            for row in range(num_rows):
++                tile = tiles[slot, row]
++                if row > 0:
++                    tile = blend(tiles[slot, row - 1], tile, height_overlaps[row - 1], dim=-2)
++                tile = tile[..., : keep_h[row], :]
++                if column > 0:
++                    edge = left[0][:, slot, :, :, tops[row] : tops[row] + keep_h[row]]
++                    tile = blend(
++                        edge.permute(1, 2, 0, 3, 4), tile, width_overlaps[column - 1], dim=-1
++                    )
++                rows.append(tile[..., : keep_w[column]])
++            return torch.cat(rows, dim=-2)
++
++        if not self.merge_per_slot(len(runs)):
++
++            def stitch(tiles, index, *left):
++                stitched = [stitch_slot(slot, column, tiles, index, *left) for slot, column in enumerate(columns)]
++                return (*stitched, *(epilogue(stitched) if epilogue is not None else ()))
++
++            outputs = self.run_graph("stitch", key, stitch, tiles, index, *left)
++            return (outputs[: len(runs)], *outputs[len(runs) :])
++
++        # One graph per slot (cached by slot and column), then the epilogue on its own: a rank's
++        # whole stitch in one graph needs 27-37 GB of HBM at 4 ranks (16x the 48xl's slots each).
++        stitched = []
++        for slot, column in enumerate(columns):
++            def one(tiles, index, *left, slot=slot, column=column):
++                return stitch_slot(slot, column, tiles, index, *left)
+ 
+-        outputs = self.run_graph("stitch", key, stitch, tiles, index, *left)
+-        return (outputs[: len(runs)], *outputs[len(runs) :])
++            stitched.append(self.run_graph("stitch_slot", (*key, slot, column), one, tiles, index, *left))
++        # The epilogue (the chunks' tails: pads and a stack) runs eagerly: it may return nothing.
++        extra = tuple(epilogue(list(stitched))) if epilogue is not None else ()
++        return (tuple(stitched), *extra)
+ 
+     def gather_columns(
+         self, blocks: torch.Tensor, layout: list[tuple[int, int]], num_columns, widths
 diff --git a/sglang_neuron/diffusion/kernels/flux/adaln_quant.py b/sglang_neuron/diffusion/kernels/flux/adaln_quant.py
 index dcb6eae..1626acc 100644
 --- a/sglang_neuron/diffusion/kernels/flux/adaln_quant.py
@@ -958,7 +1091,7 @@ index fdb0b46..2d3a520 100644
 +        dist.broadcast(result, src=ranks[last], group=cpu_group, async_op=True).wait(timeout)
 +        return from_wire(result)
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
-index f058909..47f21d0 100644
+index f058909..df5e764 100644
 --- a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
 +++ b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
 @@ -7,6 +7,7 @@ rank's CP slice of the packed sequence, 1/TP of it per rank under ``tp_sequence_
@@ -993,7 +1126,7 @@ index f058909..47f21d0 100644
  
  _FP32_MODULES = frozenset(DiffusersMiniMaxH3Transformer3DModel._keep_in_fp32_modules)
  
-@@ -90,6 +108,22 @@ class MiniMaxH3Config:
+@@ -90,6 +108,27 @@ class MiniMaxH3Config:
      tp_sequence_parallel: bool = True
      # Reuse a schedule's block_modulations across requests (NeuronMiniMaxH3Model.denoise).
      adaln_cache: bool = True
@@ -1013,10 +1146,15 @@ index f058909..47f21d0 100644
 +    # the projection weights never reach the device and ``block_modulations`` only looks rows up.
 +    # For fixed schedules (Pika's knots); a timestep outside the table is an error.
 +    adaln_table: bool = False
++    # Compile the DiT as three graphs, not one: the rows' embedding (``_prologue``), ONE block
++    # graph that every block runs with its own weights as inputs (``_block_call``), and the norm
++    # and heads (``_epilogue``). The whole-model graph of a TP4 5 s request needs >110 GB of host
++    # memory in neuronx-cc (a trn2.3xlarge has 124 GB); a block's is 1/50 of it.
++    compile_per_block: bool = False
  
      def __post_init__(self):
          assert 2 * MINIMAX_H3_MODALITY_NUM * self.rope_freq_dim <= self.attention_head_dim
-@@ -119,6 +153,41 @@ class MiniMaxH3SwiGLU(nn.Module):
+@@ -119,6 +158,41 @@ class MiniMaxH3SwiGLU(nn.Module):
          self.down_proj_weight = nn.Parameter(torch.empty(inner_per_rank, dim))
          set_weight_loader(self.down_proj_weight, row_weight_loader(inner_per_rank, tp_size))
  
@@ -1058,7 +1196,7 @@ index f058909..47f21d0 100644
      def forward(self, x: torch.Tensor, sp_lengths: tuple[int, int] | None = None) -> torch.Tensor:
          # SP: rows are independent, so the padded gathered rows go through untrimmed.
          if sp_lengths is not None:
-@@ -126,6 +195,9 @@ class MiniMaxH3SwiGLU(nn.Module):
+@@ -126,6 +200,9 @@ class MiniMaxH3SwiGLU(nn.Module):
          shape = x.shape
          x = x.reshape(-1, shape[-1])
          num_rows = x.shape[0]
@@ -1068,7 +1206,7 @@ index f058909..47f21d0 100644
          # The mlp CTE kernel splits the rows over the LNC cores and fails validation when they do
          # not divide, which its eligibility check misses (the refiner's and an unsplit
          # sequence's rows can be odd). Pad, then drop the pad rows.
-@@ -196,12 +268,72 @@ class MiniMaxH3Attention(nn.Module):
+@@ -196,12 +273,72 @@ class MiniMaxH3Attention(nn.Module):
  
          self.scale = 1.0 / (head_dim**0.5)
          self.ring_bound_holds = True
@@ -1141,7 +1279,7 @@ index f058909..47f21d0 100644
      def forward(
          self,
          hidden_states: torch.Tensor,
-@@ -217,7 +349,7 @@ class MiniMaxH3Attention(nn.Module):
+@@ -217,7 +354,7 @@ class MiniMaxH3Attention(nn.Module):
              )
          # A matmul: the fused width (3 x 7168 / TP) does not fit vn.functional.qkv_proj's NKI
          # kernel in SBUF at any TP size the 56 heads allow on 64 cores.
@@ -1150,7 +1288,7 @@ index f058909..47f21d0 100644
          q, k, v = (
              t.unflatten(2, (self.num_heads, self.head_dim))
              for t in torch.tensor_split(qkv, self.qkv_split, dim=-1)
-@@ -231,31 +363,24 @@ class MiniMaxH3Attention(nn.Module):
+@@ -231,31 +368,24 @@ class MiniMaxH3Attention(nn.Module):
              q = _apply_rotary_emb(q, cos, sin)
              k = _apply_rotary_emb(k, cos, sin)
  
@@ -1199,7 +1337,30 @@ index f058909..47f21d0 100644
          if sp_lengths is not None:
              return sp_exit(out, self.tp_group, self.tp_size, True, sp_lengths[1])
          return sp_exit(out, self.tp_group, self.tp_size, False)
-@@ -416,6 +541,8 @@ class MiniMaxH3Block(nn.Module):
+@@ -356,6 +486,22 @@ def _local_rows(
+     return cp_rows, cp_start + sp_rows, (cp_len, padded_len)
+ 
+ 
++def _meta_clone(module: nn.Module) -> nn.Module:
++    """``module``'s structure with meta placeholders for its tensors: each submodule a shallow
++    copy (process groups, flags and sizes shared, not copied), its parameter, buffer and
++    submodule tables new."""
++    import copy
++
++    clone = copy.copy(module)
++    clone._parameters = {
++        k: None if v is None else nn.Parameter(torch.empty_like(v, device="meta"), requires_grad=False)
++        for k, v in module._parameters.items()
++    }
++    clone._buffers = {k: None if v is None else torch.empty_like(v, device="meta") for k, v in module._buffers.items()}
++    clone._modules = {k: None if m is None else _meta_clone(m) for k, m in module._modules.items()}
++    return clone
++
++
+ def _packed_sources(
+     text_indices: torch.Tensor, video_indices: torch.Tensor, audio_indices: torch.Tensor
+ ) -> torch.Tensor:
+@@ -416,6 +562,8 @@ class MiniMaxH3Block(nn.Module):
              row_indices=adaln_indices,
          )
          attn_out = self.attn(h, rotary_emb, kv_valid, num_pad, sp_lengths)
@@ -1208,7 +1369,7 @@ index f058909..47f21d0 100644
          hidden_states, h = adaln_modulate(
              attn_out,
              self._mul(self.norm2, scale_mlp),
-@@ -425,6 +552,7 @@ class MiniMaxH3Block(nn.Module):
+@@ -425,6 +573,7 @@ class MiniMaxH3Block(nn.Module):
              residual=hidden_states,
              gate=gate_msa,
              row_indices=adaln_indices,
@@ -1216,7 +1377,7 @@ index f058909..47f21d0 100644
          )
          ff_out = self.ff(h, sp_lengths)
          gate_mlp = gate_mlp.index_select(0, adaln_indices)
-@@ -516,6 +644,9 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -516,6 +665,9 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          self.transformer_blocks = nn.ModuleList(
              [MiniMaxH3Block(cfg) for _ in range(cfg.num_layers)]
          )
@@ -1226,7 +1387,158 @@ index f058909..47f21d0 100644
  
          self.norm_out = MiniMaxH3AdaLayerNormOut(
              hidden_size=dim, time_embed_dim=cfg.time_embed_dim, eps=cfg.final_norm_eps
-@@ -652,7 +783,11 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -548,10 +700,81 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+             raise ValueError(
+                 f"`position_ids` must be (seq_len, 3), got {list(position_ids.shape)}."
+             )
+-        seq_len = position_ids.shape[0]
++        num_pad, sp_lengths = self._layout(position_ids.shape[0])
++        hidden_states, adaln_indices, rotary_emb, kv_valid, temb, row_timesteps = self._prologue(
++            hidden_states,
++            audio_hidden_states,
++            encoder_hidden_states,
++            timestep,
++            timestep_indices,
++            token_tags,
++            position_ids,
++            video_indices,
++            audio_indices,
++            text_indices,
++        )
++        for block, modulation in zip(self.transformer_blocks, block_modulations, strict=True):
++            if self._compiled_block is not None:
++                tensors = {**dict(block.named_parameters()), **dict(block.named_buffers())}
++                hidden_states = self._compiled_block(
++                    tensors, hidden_states, modulation, adaln_indices, rotary_emb, kv_valid, num_pad, sp_lengths
++                )
++            else:
++                hidden_states = block(
++                    hidden_states,
++                    block.adaln_proj.split(modulation),
++                    adaln_indices,
++                    rotary_emb,
++                    kv_valid,
++                    num_pad,
++                    sp_lengths,
++                )
++        video_output, audio_output = self._epilogue(
++            hidden_states, temb, row_timesteps, video_indices, audio_indices, sp_lengths
++        )
++        if not return_dict:
++            return (video_output, audio_output)
++        return {"sample": video_output, "audio_sample": audio_output}
++
++    # Set by ``compile`` with ``compile_per_block``.
++    _compiled_block = None
++    _template = None
++
++    def _block_template(self) -> nn.Module:
++        """A copy of block 0's structure on the meta device (its tensors only placeholders)."""
++        if self._template is None:
++            # Not a submodule: kept out of parameters(), .to and the state dict.
++            object.__setattr__(self, "_template", _meta_clone(self.transformer_blocks[0]))
++        return self._template
++
++    def _layout(self, seq_len: int) -> tuple[int, tuple[int, int] | None]:
++        """``(num_pad, sp_lengths)`` for a packed sequence of ``seq_len`` rows (``_local_rows``'
++        arithmetic, from the shape alone)."""
+         # Pad the packed sequence to a multiple of CP x LNC, so each rank's slice splits evenly
+         # over its LNC cores. Rows past seq_len are zero, at position 0, and never keys.
+         num_pad = -seq_len % (self.cp_size * (get_logical_nc_config() if self.cp_size > 1 else 1))
++        if not self.sequence_parallel:
++            return num_pad, None
++        cp_len = (seq_len + num_pad) // self.cp_size
++        return num_pad, (cp_len, sp_padded_len(cp_len, self.tp_size))
++
++    def _prologue(
++        self,
++        hidden_states,
++        audio_hidden_states,
++        encoder_hidden_states,
++        timestep,
++        timestep_indices,
++        token_tags,
++        position_ids,
++        video_indices,
++        audio_indices,
++        text_indices,
++    ):
++        """This rank's rows embedded, and what every block takes besides them: ``(hidden_states,
++        adaln_indices, rotary_emb, kv_valid, temb, row_timesteps)``."""
++        seq_len = position_ids.shape[0]
++        num_pad, _ = self._layout(seq_len)
+         if num_pad:
+             position_ids = F.pad(position_ids, (0, 0, 0, num_pad))
+         # Rank tensors, not ints, so every rank traces the same graph.
+@@ -562,7 +785,7 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+         if self.sequence_parallel:
+             tp_rank = self.tp_coord.rank_in_group_tensor.to(torch.int64)
+         # RoPE covers the CP slice attention runs on; the blocks carry `rows`, 1/TP of it under SP.
+-        cp_rows, rows, sp_lengths = _local_rows(
++        cp_rows, rows, _ = _local_rows(
+             position_ids.shape[0], position_ids.device, self.cp_size, cp_rank, self.tp_size, tp_rank
+         )
+         kv_valid = None
+@@ -586,25 +809,31 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+         temb = self.time_proj(timestep)
+         temb = self.time_embedder(temb.to(self.time_embedder.linear_1.weight.dtype))
+ 
+-        timestep_indices = timestep_indices.index_select(0, real_rows)
+-        adaln_indices = timestep_indices * MINIMAX_H3_MODALITY_NUM + token_tags.index_select(
++        row_timesteps = timestep_indices.index_select(0, real_rows)
++        adaln_indices = row_timesteps * MINIMAX_H3_MODALITY_NUM + token_tags.index_select(
+             0, real_rows
+         )
++        return hidden_states, adaln_indices, tuple(rotary_emb), kv_valid, temb, row_timesteps
+ 
+-        for block, modulation in zip(self.transformer_blocks, block_modulations, strict=True):
+-            hidden_states = block(
+-                hidden_states,
+-                block.adaln_proj.split(modulation),
+-                adaln_indices,
+-                rotary_emb,
+-                kv_valid,
+-                num_pad,
+-                sp_lengths,
+-            )
++    def _block_call(
++        self, tensors, hidden_states, modulation, adaln_indices, rotary_emb, kv_valid, num_pad, sp_lengths
++    ):
++        """One DiT block with ``tensors`` (a block's parameters and buffers by name) as its
++        weights: the blocks share module structure, so one graph serves all of them. It runs a
++        weightless template (``_block_template``), never a block whose own parameters are passed:
++        Dynamo would guard on those and compile block 0 apart from the rest."""
++        block = self._block_template()
++        return torch.func.functional_call(
++            block,
++            tensors,
++            (hidden_states, block.adaln_proj.split(modulation), adaln_indices, rotary_emb, kv_valid, num_pad, sp_lengths),
++        )
+ 
++    def _epilogue(self, hidden_states, temb, row_timesteps, video_indices, audio_indices, sp_lengths):
++        """norm_out and the heads on this rank's rows, gathered: ``(video, audio)`` outputs."""
+         # norm_out and the heads are per row, so the ranks gather the heads' outputs rather
+         # than the 42x wider hidden states.
+-        hidden_states = self.norm_out(hidden_states, temb, timestep_indices).to(
++        hidden_states = self.norm_out(hidden_states, temb, row_timesteps).to(
+             self.proj_out.weight.dtype
+         )
+         output = torch.cat(
+@@ -617,12 +846,7 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+         video_output, audio_output = output.split(
+             [self.proj_out.out_features, self.audio_proj_out.out_features], dim=-1
+         )
+-        video_output = video_output.index_select(1, video_indices)
+-        audio_output = audio_output.index_select(1, audio_indices)
+-
+-        if not return_dict:
+-            return (video_output, audio_output)
+-        return {"sample": video_output, "audio_sample": audio_output}
++        return video_output.index_select(1, video_indices), audio_output.index_select(1, audio_indices)
+ 
+     def _embed_rows(self, sources, text_embeds, video, audio) -> torch.Tensor:
+         """``cat([text_embeds, proj_in(video), audio_proj_in(audio)], dim=1)[:, sources]``,
+@@ -652,7 +876,11 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          corrupts the result (NaN, no error). One tensor per block: slicing one tensor inside
          the DiT graph gives each block its own offsets, so the blocks do not share one compiled
          body and the NEFF grows ~10x, past what fits in HBM next to the VAE.
@@ -1238,7 +1550,7 @@ index f058909..47f21d0 100644
          temb = self.time_proj(timestep)
          temb = self.time_embedder(temb.to(self.time_embedder.linear_1.weight.dtype))
          adalns = [block.adaln_proj for block in self.transformer_blocks]
-@@ -664,10 +799,71 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -664,10 +892,87 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          # Own buffers, not views of one.
          return tuple(per_block[:, index].contiguous() for index in range(len(adalns)))
  
@@ -1304,14 +1616,31 @@ index f058909..47f21d0 100644
      def compile(self, *args, **kwargs):
          """``nn.Module.compile``, plus ``block_modulations`` as its own ``<model_name>_adaln``
 -        graph, whose outputs callers pass to ``forward``."""
-+        graph, whose outputs callers pass to ``forward`` (not with ``adaln_table``: a lookup)."""
-         super().compile(*args, **kwargs)
+-        super().compile(*args, **kwargs)
++        graph, whose outputs callers pass to ``forward`` (not with ``adaln_table``: a lookup).
++
++        ``compile_per_block``: the prologue, one shared block graph and the epilogue instead of
++        the whole forward."""
++        if self.config.compile_per_block:
++            base = dict(kwargs.get("options") or {})
++            name = base.get("model_name", "minimax_h3_transformer")
++            rest = {k: v for k, v in kwargs.items() if k != "options"}
++            # One code object serves every block; its guards must not run out before the 50th.
++            torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
++            self._block_template()
++            for attr, suffix in (("_prologue", "pre"), ("_block_call", "block"), ("_epilogue", "post")):
++                compiled = torch.compile(
++                    getattr(type(self), attr).__get__(self), *args, options={**base, "model_name": f"{name}_{suffix}"}, **rest
++                )
++                setattr(self, "_compiled_block" if attr == "_block_call" else attr, compiled)
++        else:
++            super().compile(*args, **kwargs)
 +        if self.config.adaln_table:
 +            return
          kwargs = dict(kwargs)
          options = kwargs.pop("options", None) or {}
          model_name = options.get("model_name", "minimax_h3_transformer")
-@@ -679,6 +875,33 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -679,6 +984,33 @@ class MiniMaxH3Transformer3DModel(nn.Module):
              **kwargs,
          )
  
@@ -1345,7 +1674,7 @@ index f058909..47f21d0 100644
      def load_weights(
          self,
          model_name_or_path: str,
-@@ -728,3 +951,16 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -728,3 +1060,16 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          exact = [i for i, b in enumerate(self.transformer_blocks) if not b.attn.ring_bound_holds]
          if self.cp_size > 1 and exact:
              logger.info("Blocks %s attend over gathered K/V: the ring bound does not hold.", exact)
@@ -1473,10 +1802,10 @@ index d36c616..1c9a5f9 100644
  
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py
 new file mode 100644
-index 0000000..4bd3141
+index 0000000..65f2215
 --- /dev/null
 +++ b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py
-@@ -0,0 +1,741 @@
+@@ -0,0 +1,752 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Pika H3 Flex (``Pika-Labs/Pika-H3-Flex``) t2va and fl2va on Neuron.
 +
@@ -1760,7 +2089,7 @@ index 0000000..4bd3141
 +        keys = [None] * dist.get_world_size()
 +        dist.all_gather_object(keys, share_key, group=group)
 +        writer = keys.index(share_key) == dist.get_rank()
-+        params = list(module.named_parameters())
++        params = _parkable_tensors(module)
 +        layout, offset = [], 0
 +        for key, param in params:
 +            nbytes = param.numel() * param.element_size()
@@ -1786,6 +2115,17 @@ index 0000000..4bd3141
 +                for key, start, shape, dtype, nbytes in layout
 +            }
 +        logger.info("Pika: %s host copy %s (%.2f GB, %s)", name, self.path, offset / 2**30, "written" if writer else "mapped")
++
++
++def _parkable_tensors(module) -> list[tuple[str, torch.Tensor]]:
++    """What ``_park`` moves: the parameters and the buffers (packed FP8 weights are buffers),
++    each by its qualified name, every tensor once."""
++    seen, tensors = set(), []
++    for key, tensor in [*module.named_parameters(), *module.named_buffers()]:
++        if tensor is not None and id(tensor) not in seen:
++            seen.add(id(tensor))
++            tensors.append((key, tensor))
++    return tensors
 +
 +
 +class NeuronPikaH3FlexModel(NeuronMiniMaxH3Model):
@@ -2000,7 +2340,7 @@ index 0000000..4bd3141
 +        # Outside inference mode: a tensor made inside it lacks the ADInplaceOrView dispatch key
 +        # the compiled graphs' parameter guards expect, which would recompile them once.
 +        with torch.inference_mode(False), torch.no_grad():
-+            for key, param in module.named_parameters():
++            for key, param in _parkable_tensors(module):
 +                param.data = copy.tensors[key]
 +        self._parked.add(name)
 +        torch.neuron.empty_cache()
@@ -2010,7 +2350,7 @@ index 0000000..4bd3141
 +            return
 +        module = getattr(self, name)
 +        with torch.inference_mode(False), torch.no_grad():
-+            for key, param in module.named_parameters():
++            for key, param in _parkable_tensors(module):
 +                param.data = self._host_copies[name].tensors[key].to(self.device)
 +        self._parked.discard(name)
 +
@@ -4047,6 +4387,84 @@ index 0000000..0fe9497
 +                t = torch.cat([t, torch.ones_like(t[:1])])
 +                assert {float(v) for v in t.tolist()} <= values
 +    assert len(values) <= 40
+diff --git a/tests/test_dit_per_block.py b/tests/test_dit_per_block.py
+new file mode 100644
+index 0000000..be000a5
+--- /dev/null
++++ b/tests/test_dit_per_block.py
+@@ -0,0 +1,72 @@
++# SPDX-License-Identifier: Apache-2.0
++"""CPU checks of the DiT's ``compile_per_block`` path: the prologue / shared-block / epilogue
++split computes exactly the whole forward, eagerly and under Dynamo (one block graph for every
++block, no recompiles past the first).
++
++Run with ``TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest tests/test_dit_per_block.py``.
++"""
++
++import torch
++from test_adaln_table import _build
++
++from sglang_neuron.diffusion.models.minimax_h3 import minimax_h3_transformer as mt
++
++
++def _inputs(model):
++    cfg = model.config
++    g = torch.Generator().manual_seed(1)
++    nt, nv, na = 5, 12, 4
++    n = nt + nv + na
++    order = torch.randperm(n, generator=g)
++    text_indices, video_indices, audio_indices = order[:nt], order[nt : nt + nv], order[nt + nv :]
++    token_tags = torch.zeros(n, dtype=torch.long)
++    token_tags[video_indices] = 1
++    token_tags[audio_indices] = 2 % mt.MINIMAX_H3_MODALITY_NUM
++    timestep_indices = (token_tags == token_tags[audio_indices[0]]).long()
++    video_in = cfg.in_channels * 4
++    return dict(
++        hidden_states=torch.randn(1, nv, video_in, generator=g),
++        audio_hidden_states=torch.randn(1, na, cfg.audio_in_channels, generator=g),
++        encoder_hidden_states=torch.randn(1, nt, cfg.text_dim, generator=g),
++        timestep=torch.tensor([0.25, 0.5]),
++        timestep_indices=timestep_indices,
++        token_tags=token_tags,
++        position_ids=torch.randint(0, 6, (n, 3), generator=g).float(),
++        video_indices=video_indices,
++        audio_indices=audio_indices,
++        text_indices=text_indices,
++    )
++
++
++def _run(model, inputs):
++    mods = model.block_modulations(inputs["timestep"])
++    with torch.no_grad():
++        return model(**inputs, block_modulations=mods, return_dict=False)
++
++
++def test_per_block_matches_whole(monkeypatch):
++    model, _ = _build(monkeypatch, [0], 0)
++    model.build_adaln_table([0.25, 0.5])
++    inputs = _inputs(model)
++    whole = _run(model, inputs)
++    model._compiled_block = model._block_call
++    split = _run(model, inputs)
++    for w, s in zip(whole, split, strict=True):
++        torch.testing.assert_close(s, w, rtol=0, atol=0)
++
++
++def test_per_block_one_graph_under_dynamo(monkeypatch):
++    model, _ = _build(monkeypatch, [0], 0)
++    model.build_adaln_table([0.25, 0.5])
++    inputs = _inputs(model)
++    whole = _run(model, inputs)
++    torch._dynamo.reset()
++    from torch._dynamo.testing import CompileCounter
++
++    counter = CompileCounter()
++    model._block_template()  # compile() builds it before any trace
++    model._compiled_block = torch.compile(model._block_call, backend=counter, fullgraph=True)
++    split = _run(model, inputs)
++    assert counter.frame_count == 1, counter.frame_count
++    for w, s in zip(whole, split, strict=True):
++        torch.testing.assert_close(s, w)
 diff --git a/tests/test_fp8_linear.py b/tests/test_fp8_linear.py
 new file mode 100644
 index 0000000..3e42b43

@@ -3,6 +3,29 @@
 Read `sglang/README.md` first: results, design, how to run, and *Validation status of the patch*.
 This file is the handoff state.
 
+## trn2.3xlarge bring-up (2026-11-23, in progress)
+- **Box**: `i-02661eae21b4e32cb` (ap-southeast-4, aim334-dev stack, capacity block ends
+  2026-11-25 11:30Z). Its "lost network" was Epoxy's account-wide VPC Block Public Access
+  (block-ingress, 2026-11-21 00:45Z; it also killed the 48xl): egress now goes through a NAT
+  gateway + S3 gateway endpoint (tag `pika3xl-nat`, ids in `~/dev/pika-h3-box-backup/pika3xl-nat-ids.txt`),
+  SSH through the EC2 Instance Connect Endpoint: `deploy/box3xl.sh`. Data on `/data` ->
+  `/mnt/nvme/pika` (weights, `sglang-neuron` tree, cache, logs); `/dev/shm` remounted at 100 GB.
+- **Scratch repo**: `~/dev/sgl-pika` branch `trn2-3xl` (bundle `~/dev/pika-h3-box-backup/sgl-pika-3xl.bundle`);
+  the patch here is regenerated from it.
+- **Done** (each with CPU tests, 30 pass): AdaLN table (`adaln_table`, 13 timesteps, 0.12 GB a rank,
+  the 26 GB of projections never reach the device); FP8 attention (`fp8_attn`); FP8 text-encoder
+  MLPs (`text_encoder_fp8`); per-component placement at load; `residency` config; parking moves
+  buffers too (the packed FP8 weights); `compile_per_block` (prologue / one shared block graph /
+  epilogue); `fp8_linear_v2` row chunks; an NKI `get_config` memo + module-global launcher (every
+  call site used to re-trace: ~1000 traces a DiT); per-slot VAE merge graphs.
+- **What the 3xl forced** (feas1..5, `deploy/feas*_3xl.sh`): the whole-DiT NEFF compile needs
+  >110 GB host RAM (OOM-killed walrus_driver) -> per-block compile (27 GB peak); the block NEFF
+  holds 7.4 GB of HBM (spill rings 4.9 + scratchpad 2.5) -> the DiT runs alone (text encoder and
+  VAE parked on the host); the VAE's all-slot stitch graph needs 27-37 GB HBM at 4 ranks -> per slot.
+- **First DiT denoise on the 3xl completed** (feas5, 5 s t2va, 6 steps): 19.6 min including the
+  one-time trace; warm step time not yet measured. FP8 kernel check at TP4 shapes: all pass
+  (`tools/fp8_3xl_check.py`; vs BF16 rel. error 3.6-6.5%, the E4M3 norm).
+
 ## No box
 The trn2.48xlarge (`i-0f2fead61957b77b3`, ap-south-2, capacity block `cr-0d7fb090183ae9198`, CFN
 stack `pika-h3-trn2-48xl-v2`) lost its network at ~00:45 UTC 2026-11-21 (instance running, status
