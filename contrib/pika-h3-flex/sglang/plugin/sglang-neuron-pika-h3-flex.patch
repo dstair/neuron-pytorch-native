@@ -133,10 +133,19 @@ index dcb6eae..1626acc 100644
  
  def _collapse_shape_major_dimensions(shape: tuple[int, ...]) -> tuple[int, int]:
 diff --git a/sglang_neuron/diffusion/minimax_h3_pipeline.py b/sglang_neuron/diffusion/minimax_h3_pipeline.py
-index f86b063..fa33c85 100644
+index f86b063..9b2ff82 100644
 --- a/sglang_neuron/diffusion/minimax_h3_pipeline.py
 +++ b/sglang_neuron/diffusion/minimax_h3_pipeline.py
-@@ -70,15 +70,17 @@ class NeuronMiniMaxH3SamplingParams(MiniMaxH3SamplingParams):
+@@ -59,6 +59,8 @@ class NeuronMiniMaxH3PipelineConfig(PipelineConfig):
+ 
+     task_type: ModelTaskType = ModelTaskType.TI2V
+     transformer_overrides: dict = field(default_factory=dict)
++    # FP8 W8A8 SwiGLU MLPs in the text encoder (~80% of its weights: 13 -> ~8 GB a rank at TP4).
++    text_encoder_fp8: bool = False
+ 
+ 
+ MINIMAX_H3_NEURON_TASKS = ("t2va", "fl2va")
+@@ -70,15 +72,17 @@ class NeuronMiniMaxH3SamplingParams(MiniMaxH3SamplingParams):
  
      # The floor SGLang's warmup request takes: the model's scheduler needs two steps.
      min_num_inference_steps: ClassVar[int] = 2
@@ -156,7 +165,7 @@ index f86b063..fa33c85 100644
                  f"got {self.task!r}"
              )
          if int(self.num_outputs_per_prompt or 1) > 1:
-@@ -166,6 +168,65 @@ def _load_keyframes(sources, localize=lambda source: source) -> list[Image.Image
+@@ -166,6 +170,65 @@ def _load_keyframes(sources, localize=lambda source: source) -> list[Image.Image
      return [None if v is None else Image.frombytes("RGB", *v) for v in value]
  
  
@@ -222,7 +231,7 @@ index f86b063..fa33c85 100644
  def _generator(batch: Req) -> torch.Generator:
      """A CPU generator seeded with the request's seed: the noise is the same on every host."""
      generator = batch.generator
-@@ -216,11 +277,20 @@ class NeuronMiniMaxH3Stage(PipelineStage):
+@@ -216,11 +279,20 @@ class NeuronMiniMaxH3Stage(PipelineStage):
          if plan is None:
              raise ValueError("MiniMax-H3 needs a request with task, conditions and target")
          shape = plan.shape
@@ -246,7 +255,7 @@ index f86b063..fa33c85 100644
              height=int(shape["height"]),
              width=int(shape["width"]),
              num_frames=int(shape["frame_count"]),
-@@ -232,6 +302,10 @@ class NeuronMiniMaxH3Stage(PipelineStage):
+@@ -232,6 +304,10 @@ class NeuronMiniMaxH3Stage(PipelineStage):
          if not self.model.is_output_rank:
              return OutputBatch(output=None, metrics=batch.metrics)
          _record_request_metrics(batch.metrics, metrics)
@@ -257,7 +266,7 @@ index f86b063..fa33c85 100644
          return OutputBatch(
              # One (T, H, W, 3) uint8 array per output: SGLang's ready-to-encode frame layout.
              output=video.numpy(),
-@@ -242,6 +316,41 @@ class NeuronMiniMaxH3Stage(PipelineStage):
+@@ -242,6 +318,41 @@ class NeuronMiniMaxH3Stage(PipelineStage):
          )
  
  
@@ -299,7 +308,7 @@ index f86b063..fa33c85 100644
  class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
      """MiniMax-H3 (``MiniMaxH3ModularPipeline`` checkpoints) on Neuron."""
  
-@@ -252,14 +361,27 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
+@@ -252,14 +363,28 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
      # The Neuron model loads its own components from the checkpoint directory.
      _required_config_modules: list[str] = []
  
@@ -317,6 +326,7 @@ index f86b063..fa33c85 100644
 +            dtype=torch.bfloat16,
 +            vae_patch_parallel_size=world,
 +            model_config=server_args.pipeline_config.transformer_overrides,
++            text_encoder_fp8=getattr(server_args.pipeline_config, "text_encoder_fp8", False),
 +        )
 +
      def load_modules(self, server_args, loaded_modules=None) -> dict:
@@ -330,7 +340,7 @@ index f86b063..fa33c85 100644
  
          world = dist.get_world_size()
          tp = int(server_args.tp_size or 1)
-@@ -273,26 +395,26 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
+@@ -273,26 +398,26 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
          runtime.initialize_model_groups(
              tensor_parallel_size=tp, context_parallel_size=cp, cfg_parallel_size=1
          )
@@ -365,7 +375,7 @@ index f86b063..fa33c85 100644
              time.perf_counter() - t0,
              tp,
              cp,
-@@ -308,3 +430,99 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
+@@ -308,3 +433,100 @@ class NeuronMiniMaxH3Pipeline(ComposedPipelineBase):
          self.add_stage(
              NeuronMiniMaxH3Stage(self.modules["neuron_minimax_h3"]), "neuron_minimax_h3_stage"
          )
@@ -457,6 +467,7 @@ index f86b063..fa33c85 100644
 +            dtype=torch.bfloat16,
 +            vae_patch_parallel_size=world,
 +            model_config=config.transformer_overrides,
++            text_encoder_fp8=getattr(config, "text_encoder_fp8", False),
 +        )
 +
 +
@@ -494,7 +505,7 @@ index 69e6fcf..d328c69 100644
 +PIKA_H3_FLEX_PIPELINE_NAME = "PikaH3FlexPipeline"
 +PIKA_H3_FLEX_HF_PATHS = ("Pika-Labs/Pika-H3-Flex",)
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/encoders.py b/sglang_neuron/diffusion/models/minimax_h3/encoders.py
-index fdb0b46..dd78f62 100644
+index fdb0b46..2d3a520 100644
 --- a/sglang_neuron/diffusion/models/minimax_h3/encoders.py
 +++ b/sglang_neuron/diffusion/models/minimax_h3/encoders.py
 @@ -2,6 +2,7 @@
@@ -505,7 +516,50 @@ index fdb0b46..dd78f62 100644
  import logging
  import os
  from collections import namedtuple
-@@ -553,11 +554,25 @@ class NeuronQwen3VLTextModel(nn.Module):
+@@ -487,10 +488,39 @@ class NeuronQwen3VLMLP(nn.Module):
+             intermediate_size, hidden_size, dtype=dtype, tp_group=tp_group
+         )
+ 
+-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+-        output = mlp(
+-            hidden_states, self.gate_proj.weight, self.up_proj.weight, self.down_proj.weight
++    fp8 = False
++
++    @torch.no_grad()
++    def quantize_fp8(self) -> None:
++        """Pack up/gate (``[up | gate]`` stripes) and down for ``fp8_linear_v2`` W8A8 on the host,
++        before ``.to``, and free the BF16 weights (the DiT FFN's recipe, no rotation)."""
++        from sglang_neuron.diffusion.quantization.fp8_linear import pack_swiglu_weight, pack_weight
++
++        up, gate, down = (
++            layer.weight.detach().cpu().float() for layer in (self.up_proj, self.gate_proj, self.down_proj)
+         )
++        self._dim = down.shape[1]
++        packed, scales = pack_swiglu_weight(up, gate)
++        self.register_buffer("fp8_upgate", packed)
++        self.register_buffer("fp8_upgate_scales", scales)
++        packed, scales = pack_weight(down)
++        self.register_buffer("fp8_down", packed)
++        self.register_buffer("fp8_down_scales", scales)
++        del self.gate_proj, self.up_proj, self.down_proj
++        self.fp8 = True
++
++    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        if self.fp8:
++            from sglang_neuron.diffusion.quantization.fp8_linear import fp8_linear_v2
++
++            rows = hidden_states.reshape(-1, hidden_states.shape[-1])
++            hidden = fp8_linear_v2(rows, self.fp8_upgate, self.fp8_upgate_scales, None, swiglu=True)
++            output = fp8_linear_v2(hidden, self.fp8_down, self.fp8_down_scales, None, self._dim)
++            output = output.reshape(*hidden_states.shape[:-1], self._dim)
++        else:
++            output = mlp(
++                hidden_states, self.gate_proj.weight, self.up_proj.weight, self.down_proj.weight
++            )
+         if self.tp_size > 1:
+             dist.all_reduce(output, group=self.tp_group)
+         return output
+@@ -553,11 +583,25 @@ class NeuronQwen3VLTextModel(nn.Module):
      """The vocab-sharded embedding and the first ``num_layers`` Qwen3-VL text blocks, with no
      final norm."""
  
@@ -533,7 +587,7 @@ index fdb0b46..dd78f62 100644
              self.embed_tokens = VocabDimShardedEmbedding(
                  config.vocab_size, config.hidden_size, dtype=dtype, tp_group=tp_group
              )
-@@ -572,6 +587,7 @@ class NeuronQwen3VLTextModel(nn.Module):
+@@ -572,6 +616,7 @@ class NeuronQwen3VLTextModel(nn.Module):
              )
          else:
              self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, dtype=dtype)
@@ -541,7 +595,7 @@ index fdb0b46..dd78f62 100644
          self.layers = nn.ModuleList(
              [
                  NeuronQwen3VLDecoderLayer(
-@@ -584,7 +600,9 @@ class NeuronQwen3VLTextModel(nn.Module):
+@@ -584,7 +629,9 @@ class NeuronQwen3VLTextModel(nn.Module):
                      dtype=dtype,
                      tp_group=tp_group,
                  )
@@ -552,7 +606,7 @@ index fdb0b46..dd78f62 100644
              ]
          )
  
-@@ -631,18 +649,75 @@ class NeuronQwen3VLTextModel(nn.Module):
+@@ -631,18 +678,75 @@ class NeuronQwen3VLTextModel(nn.Module):
                  rank=torch.zeros_like(rank),
              )
  
@@ -633,7 +687,7 @@ index fdb0b46..dd78f62 100644
  
  
  class NeuronQwen3VLTextEncoder(nn.Module):
-@@ -661,15 +736,35 @@ class NeuronQwen3VLTextEncoder(nn.Module):
+@@ -661,15 +765,35 @@ class NeuronQwen3VLTextEncoder(nn.Module):
      get_rope_index = Qwen3VLModel.get_rope_index
      get_vision_position_ids = Qwen3VLModel.get_vision_position_ids
  
@@ -670,7 +724,7 @@ index fdb0b46..dd78f62 100644
          tc = self.config.text_config
          if tc.num_hidden_layers <= self.num_conditioning_layers:
              raise ValueError(
-@@ -679,11 +774,24 @@ class NeuronQwen3VLTextEncoder(nn.Module):
+@@ -679,13 +803,36 @@ class NeuronQwen3VLTextEncoder(nn.Module):
                  "truncated to exactly that depth is post-norm."
              )
          # FP32 vision tower; its rows round to BF16 once, where the text blocks take them.
@@ -698,8 +752,20 @@ index fdb0b46..dd78f62 100644
 +            layer_range=self._layer_range,
          )
  
++    def quantize_fp8(self) -> int:
++        """FP8 W8A8 SwiGLU MLPs in this rank's text blocks (after the load, before ``.to``); the
++        attention, embeddings, norms and the vision tower stay BF16. Returns the count."""
++        from sglang_neuron.diffusion.quantization.fp8_linear import fp8_linear_v2_launcher
++
++        fp8_linear_v2_launcher()  # Built here, outside the traced graphs (see its docstring).
++        for layer in self.language_model.layers:
++            layer.mlp.quantize_fp8()
++        return len(self.language_model.layers)
++
      def load_weights(self, model_path: str):
-@@ -708,22 +816,44 @@ class NeuronQwen3VLTextEncoder(nn.Module):
+         """Load the conditioner from ``<model_path>/text_encoder``, sharded for this rank."""
+         num_params = load_checkpoint(
+@@ -708,22 +855,44 @@ class NeuronQwen3VLTextEncoder(nn.Module):
      def _encode_keyframes(self, pixel_values, image_grid_thw, image_positions, device):
          """Run the vision tower once per keyframe; returns their output rows in order and the
          rows' sequence positions, ``image_positions`` (the ``<|image_pad|>`` rows)."""
@@ -751,7 +817,7 @@ index fdb0b46..dd78f62 100644
          # Joined on the host, where this encoder builds its graphs' inputs.
          encoder_embeds = (
              outputs[0]
-@@ -731,7 +861,7 @@ class NeuronQwen3VLTextEncoder(nn.Module):
+@@ -731,7 +900,7 @@ class NeuronQwen3VLTextEncoder(nn.Module):
              else torch.cat([out.cpu() for out in outputs], dim=1).to(device)
          )
          # Cast on the host: a host-to-device copy cannot cast.
@@ -760,7 +826,7 @@ index fdb0b46..dd78f62 100644
  
      def compile(self, *args, **kwargs):
          """Compile the text and vision graphs, lazily: text-only use never builds the vision one.
-@@ -741,8 +871,11 @@ class NeuronQwen3VLTextEncoder(nn.Module):
+@@ -741,8 +910,11 @@ class NeuronQwen3VLTextEncoder(nn.Module):
          kwargs.setdefault("dynamic", False)
          # Bound methods, not the modules: a compiled module assigned here would register as a
          # submodule and duplicate its weights in state_dict.
@@ -774,7 +840,7 @@ index fdb0b46..dd78f62 100644
  
      def forward(
          self,
-@@ -750,6 +883,8 @@ class NeuronQwen3VLTextEncoder(nn.Module):
+@@ -750,6 +922,8 @@ class NeuronQwen3VLTextEncoder(nn.Module):
          attention_mask: torch.Tensor,
          pixel_values: torch.Tensor | None = None,
          image_grid_thw: torch.Tensor | None = None,
@@ -783,7 +849,7 @@ index fdb0b46..dd78f62 100644
      ) -> _TextEncoderOutput:
          """Encode a ``[1, bucket]`` presentation, right-padded to a multiple of
          ``MINIMAX_H3_TEXT_SEQ_BUCKET``; returns ``[1, T, hidden]`` for its T real tokens.
-@@ -778,32 +913,98 @@ class NeuronQwen3VLTextEncoder(nn.Module):
+@@ -778,32 +952,98 @@ class NeuronQwen3VLTextEncoder(nn.Module):
          if not attention_mask[0, :T].all():
              raise ValueError("input_ids must be right-padded")
          device = next(self.parameters()).device
@@ -892,7 +958,7 @@ index fdb0b46..dd78f62 100644
 +        dist.broadcast(result, src=ranks[last], group=cpu_group, async_op=True).wait(timeout)
 +        return from_wire(result)
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
-index f058909..d8991f9 100644
+index f058909..47f21d0 100644
 --- a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
 +++ b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
 @@ -7,6 +7,7 @@ rank's CP slice of the packed sequence, 1/TP of it per rank under ``tp_sequence_
@@ -1245,7 +1311,7 @@ index f058909..d8991f9 100644
          kwargs = dict(kwargs)
          options = kwargs.pop("options", None) or {}
          model_name = options.get("model_name", "minimax_h3_transformer")
-@@ -679,6 +875,30 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -679,6 +875,33 @@ class MiniMaxH3Transformer3DModel(nn.Module):
              **kwargs,
          )
  
@@ -1255,6 +1321,9 @@ index f058909..d8991f9 100644
 +        cfg = self.config
 +        if not (cfg.fp8_ffn or cfg.fp8_attn):
 +            return 0
++        from sglang_neuron.diffusion.quantization.fp8_linear import fp8_linear_v2_launcher
++
++        fp8_linear_v2_launcher()  # Built here, outside the traced graphs (see its docstring).
 +        skip = {int(i) for i in cfg.fp8_skip_blocks}
 +        count = 0
 +        for index, block in enumerate(self.transformer_blocks):
@@ -1276,7 +1345,7 @@ index f058909..d8991f9 100644
      def load_weights(
          self,
          model_name_or_path: str,
-@@ -728,3 +948,16 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -728,3 +951,16 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          exact = [i for i, b in enumerate(self.transformer_blocks) if not b.attn.ring_bound_holds]
          if self.cp_size > 1 and exact:
              logger.info("Blocks %s attend over gathered K/V: the ring bound does not hold.", exact)
@@ -1294,7 +1363,7 @@ index f058909..d8991f9 100644
 +                rows.append((index, values))
 +    return rows
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/neuron_minimax_h3.py b/sglang_neuron/diffusion/models/minimax_h3/neuron_minimax_h3.py
-index d36c616..e0e52d8 100644
+index d36c616..1c9a5f9 100644
 --- a/sglang_neuron/diffusion/models/minimax_h3/neuron_minimax_h3.py
 +++ b/sglang_neuron/diffusion/models/minimax_h3/neuron_minimax_h3.py
 @@ -56,7 +56,11 @@ from sglang_neuron.diffusion.models.minimax_h3.encoders import (
@@ -1322,7 +1391,18 @@ index d36c616..e0e52d8 100644
      def __init__(
          self,
          model_path: str,
-@@ -242,7 +251,10 @@ class NeuronMiniMaxH3Model(nn.Module):
+@@ -220,8 +229,10 @@ class NeuronMiniMaxH3Model(nn.Module):
+         dtype: torch.dtype = torch.bfloat16,
+         vae_patch_parallel_size: int = 64,
+         model_config: dict | None = None,
++        text_encoder_fp8: bool = False,
+     ):
+         super().__init__()
++        self.text_encoder_fp8 = bool(text_encoder_fp8)
+         self.model_path = model_path
+         self.device = neuron_device()
+         self.dtype = dtype
+@@ -242,7 +253,10 @@ class NeuronMiniMaxH3Model(nn.Module):
          self._resize_keyframes = MiniMaxH3ModularPipeline(blocks=MiniMaxH3ResizeStep())
          # The TP group, not WORLD: the vision tower's 16 heads cannot split over tp * cp ranks.
          self.text_encoder = NeuronQwen3VLTextEncoder(
@@ -1334,7 +1414,7 @@ index d36c616..e0e52d8 100644
          )
  
          cfg = DiffusersMiniMaxH3Transformer3DModel.load_config(
-@@ -312,15 +324,41 @@ class NeuronMiniMaxH3Model(nn.Module):
+@@ -312,15 +326,45 @@ class NeuronMiniMaxH3Model(nn.Module):
                  module.to(*args, **kwargs)
          return self
  
@@ -1347,6 +1427,10 @@ index d36c616..e0e52d8 100644
          """Load the conditioner, DiT and VAE weights."""
          model_path = self.model_path
          self.text_encoder.load_weights(model_path)
++        if self.text_encoder_fp8:
++            count = self.text_encoder.quantize_fp8()
++            if self.is_output_rank:
++                logger.info("MiniMax-H3: FP8 W8A8 MLP in %d text-encoder blocks", count)
 +        self._place("text_encoder")
          self.transformer.load_weights(os.path.join(model_path, "transformer"))
 +        self._finish_transformer()
@@ -1376,7 +1460,7 @@ index d36c616..e0e52d8 100644
  
      @property
      def processor(self) -> Qwen3VLProcessor:
-@@ -345,6 +383,10 @@ class NeuronMiniMaxH3Model(nn.Module):
+@@ -345,6 +389,10 @@ class NeuronMiniMaxH3Model(nn.Module):
          options["compiler_args"] = VAE_COMPILER_ARGS
          # Decoder tiles use one fixed spatial shape.
          kwargs.setdefault("fullgraph", True)
@@ -2739,6 +2823,101 @@ index 0000000..0a2f388
 +        if partition:
 +            return partition
 +    return "fl2va"
+diff --git a/sglang_neuron/diffusion/neuron_api.py b/sglang_neuron/diffusion/neuron_api.py
+index 140f8db..3371d71 100644
+--- a/sglang_neuron/diffusion/neuron_api.py
++++ b/sglang_neuron/diffusion/neuron_api.py
+@@ -73,6 +73,7 @@ def wrap_nki_kernel(kernel, *, supported_lnc: tuple[int, ...]):
+     does not support raises rather than selecting another degree.
+     """
+     lnc = coerce_lnc(get_logical_nc_config(), supported_lnc=supported_lnc)
++    memoize_nki_kernel_configs()
+     return nki_wrap_function()(kernel)[lnc]
+ 
+ 
+@@ -88,6 +89,82 @@ def wrap_nki_kernel_if_supported(kernel, *, supported_lnc: tuple[int, ...]):
+ def initialize() -> None:
+     """Import torch_neuronx, which registers the ``neuron`` device type and ``torch.neuron``."""
+     import_module(_TORCH_NEURONX_PACKAGE_MODULE)
++    memoize_nki_kernel_configs()
++
++
++_NKI_CONFIG_MEMO: dict | None = None
++
++
++def _nki_config_key(kernel, kwargs) -> tuple | None:
++    """A ``get_config`` call's identity: the kernel function and its specialization's fields, and
++    each argument's shape and dtype (tensors: ``get_kernel_config`` hands it contiguous meta
++    tensors) or ``repr`` (constants). None when an argument has no stable identity."""
++    import dataclasses
++
++    import torch
++
++    fields = ()
++    if dataclasses.is_dataclass(kernel):
++        fields = tuple(
++            (f.name, repr(getattr(kernel, f.name, None)))
++            for f in dataclasses.fields(kernel)
++            # The caller's frame (source locations for diagnostics) differs at every call site.
++            if f.name not in ("func", "_invocation_frame")
++        )
++    parts = []
++    for name in sorted(kwargs):
++        value = kwargs[name]
++        if isinstance(value, torch.Tensor):
++            if value.device.type != "meta":
++                return None
++            parts.append((name, tuple(value.shape), str(value.dtype)))
++        elif value is None or isinstance(value, (bool, int, float, str, tuple)):
++            parts.append((name, repr(value)))
++        else:
++            return None
++    func = getattr(kernel, "func", None)
++    code = getattr(func, "__code__", None)
++    if code is None:
++        return None
++    # The code object, not the function: Dynamo ignores ``functools.cache`` on a launcher
++    # builder and runs it again at every call site, so one kernel arrives as many equal
++    # function objects (same code, defaults and closure).
++    kwdefaults = sorted((func.__kwdefaults__ or {}).items())
++    return (id(code), repr(func.__defaults__), repr(kwdefaults), type(kernel).__name__, fields, tuple(parts))
++
++
++def memoize_nki_kernel_configs() -> None:
++    """Memoize torch-neuronx's ``get_config`` (the NKI HOP's fake/meta-time kernel compile) per
++    kernel, shapes, dtypes and constants, within the process.
++
++    torch-neuronx derives the key of its own config cache by compiling the kernel
++    (``CompileKernel.get_cache_key`` calls ``compile``), so every call site traces the kernel in
++    the NKI frontend before that cache is consulted: a TP4 DiT's ~1000 FP8 projection calls traced
++    for over an hour at ~0.8 s each. The config depends only on what the key holds (the arguments
++    are meta tensors there). ``PIKA_NKI_CONFIG_MEMO=0`` turns it off."""
++    global _NKI_CONFIG_MEMO
++    if _NKI_CONFIG_MEMO is not None or os.environ.get("PIKA_NKI_CONFIG_MEMO", "1") == "0":
++        return
++    try:
++        from torch_neuronx import nki_hop, nki_kernel
++    except ImportError:
++        return
++    original = nki_kernel.get_config
++    memo: dict = {}
++
++    def get_config(kernel, **kwargs):
++        key = _nki_config_key(kernel, kwargs)
++        if key is None:
++            return original(kernel, **kwargs)
++        config = memo.get(key)
++        if config is None:
++            config = memo[key] = original(kernel, **kwargs)
++        return config
++
++    get_config.__wrapped__ = original
++    nki_kernel.get_config = get_config
++    nki_hop.get_config = get_config
++    _NKI_CONFIG_MEMO = memo
+ 
+ 
+ # torch-neuronx's ShardIndexInjection FX pass (neuron_dynamo_backend/fx/passes/
 diff --git a/sglang_neuron/diffusion/platform.py b/sglang_neuron/diffusion/platform.py
 index 0f0301b..5ad0a24 100644
 --- a/sglang_neuron/diffusion/platform.py
@@ -2877,10 +3056,10 @@ index 55dfd20..0e27309 100644
      hidden_dim = hidden_3d.shape[-1]
 diff --git a/sglang_neuron/diffusion/quantization/fp8_linear.py b/sglang_neuron/diffusion/quantization/fp8_linear.py
 new file mode 100644
-index 0000000..8a6a47c
+index 0000000..f4d8c45
 --- /dev/null
 +++ b/sglang_neuron/diffusion/quantization/fp8_linear.py
-@@ -0,0 +1,638 @@
+@@ -0,0 +1,667 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Trainium2 FP8 W8A8 prefill linear with an optional fused ConvRot rotation.
 +
@@ -3338,11 +3517,20 @@ index 0000000..8a6a47c
 +    return fp8_linear_v2_kernel
 +
 +
-+@functools.cache
-+def fp8_linear_v2_launcher():
-+    from sglang_neuron.diffusion.neuron_api import wrap_nki_kernel
++_V2_LAUNCHER = None
 +
-+    return wrap_nki_kernel(_kernel_v2(), supported_lnc=(2,))
++
++def fp8_linear_v2_launcher():
++    """The v2 kernel's HOP, built once per process. A module global, not ``functools.cache``:
++    Dynamo ignores the cache wrapper and would rebuild (and register) the kernel at every call
++    site of a traced graph; call it once outside the graph (``quantize_fp8`` does) and the graph
++    reads the global."""
++    global _V2_LAUNCHER
++    if _V2_LAUNCHER is None:
++        from sglang_neuron.diffusion.neuron_api import wrap_nki_kernel
++
++        _V2_LAUNCHER = wrap_nki_kernel(_kernel_v2(), supported_lnc=(2,))
++    return _V2_LAUNCHER
 +
 +
 +# --- host side -----------------------------------------------------------------------------------
@@ -3490,13 +3678,33 @@ index 0000000..8a6a47c
 +) -> torch.Tensor:
 +    """``x @ W`` (or, with ``swiglu``, ``silu(x @ W_gate) * (x @ W_up)`` for a
 +    :func:`pack_swiglu_weight` weight) for a BF16 ``[M, K]`` ``x``, any ``M``, with no padding or
-+    cropping around the kernel."""
++    cropping around the kernel up to ``PIKA_FP8_MAX_ROWS`` rows.
++
++    Past that, the rows run as equal chunks of at most that many (the last padded): the kernel
++    unrolls its row tiles at trace time, so one call over a TP4 DiT's gathered ~37.7k rows traced
++    for over an hour in the NKI frontend; every chunk has one shape and traces once."""
++    max_rows = int(os.environ.get("PIKA_FP8_MAX_ROWS", "4736"))
++    rows = x.shape[0]
++    if max_rows > 0 and rows > max_rows:
++        count = -(-rows // max_rows)
++        chunk = -(-rows // count)
++        chunk = -(-chunk // 128) * 128
++        pad = count * chunk - rows
++        if pad:
++            x = F.pad(x, (0, 0, 0, pad))
++        outs = [
++            fp8_linear_v2(part, packed, scales, hadamard, out_n, swiglu, m_tiles, prequantized)
++            for part in x.split(chunk)
++        ]
++        out = torch.cat(outs)
++        return out[:rows] if pad else out
 +    rotate = hadamard is not None
 +    if hadamard is None:
 +        hadamard = scales  # unused; any tensor fills the slot
 +    if prequantized is None:
 +        prequantized = x.dtype == torch.int8  # pack_rows_fp8 bytes
-+    return fp8_linear_v2_launcher()(
++    launcher = _V2_LAUNCHER if _V2_LAUNCHER is not None else fp8_linear_v2_launcher()
++    return launcher(
 +        x.contiguous(), packed, scales, hadamard, m_tiles=m_tiles, rotate=rotate, out_n=out_n, swiglu=swiglu,
 +        prequantized=prequantized,
 +    )
