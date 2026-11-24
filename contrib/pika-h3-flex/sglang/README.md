@@ -19,6 +19,7 @@ references** (with their soundtrack). It replaces the vLLM-Omni port in this dir
 | same, first config that ran (`feas5`: DiT parked for the decode, VAE back after every text encode) | 4.7 s | 65.8 s | 10.3 s | 0.85 s | 82.0 s | |
 | + `attention_heads_per_call: 2` (`deploy/feas8_3xl.sh`, the current best) | 2.6 s | 62.2-64.4 s | 10.3-12.6 s | 0.84 s | **76.0-80.5 s** | |
 | **10 s** t2va (768×1344×243, ~73k rows), feas8 config (`deploy/t10s_3xl.sh`) | 2.6 s | 221.4 s (36.9 s/step) | 26.1 s | 1.3 s | **251.5 s** | coherent (`results/trn2_3xl_t2va_10s_grid.jpg`) |
+| **Server** (`sglang serve`, `/v1/videos`, `deploy/serve_3xl.sh`), 5 s t2va, feas8 config | 2.6 s | 62.0 s | 10.3 s | 0.85 s | **76.8 s** end to end | MP4 byte-identical to the offline run, same seed |
 | **fl2va** first + last keyframe, 5 s (41.8k rows; `deploy/fl2va_3xl.sh`) | 3.3 s (+2.1 s keyframe encode) | 74.3 s | 10.3 s | 0.85 s | **91.0 s** | frame 0 / 123 vs keyframes 36.8 / 35.5 dB (`results/trn2_3xl_fl2va_check.jpg`) |
 | BF16 reference (`qref`) | 6.1 s | 76.8 s | 11.8 s | 0.86 s | 95.6 s | — |
 | old vLLM-Omni port, TP4 BF16 | 4.3 s | 221 s | 20.7 s | | 246 s | |
@@ -44,7 +45,8 @@ What one 24 GB core forced (each a config switch, default off; CPU tests in `tes
 - Still per process: the runtime loads the 1.4 GB block NEFF (227 MB of SP queue JSON, ~1.8 M PE
   instructions a core, mostly the unrolled 37.7k-row attention) in ~7 min at 0% core utilization.
 
-Cold start: load 489 s + first request ~500 s (of which ~5 min is the runtime loading the block
+Cold start (server, warm caches): healthy after 534 s, first request 265 s (the split-attention
+NEFFs load in seconds); previously load 489 s + first request ~500 s (of which ~5 min is the runtime loading the block
 NEFF); a warm request's weight swaps are text encoder in 2.5 s and VAE in 1.6 s
 (`PIKA_PARK_TIMING=1`). Quality A/Bs (4 seeds vs BF16): FP8 text encoder 19.0 dB vs 18.9 with it,
 ConvRot rotation 19.0 dB (no gain, same speed): `results/trn2_3xl_quality_summary.txt`. Block
@@ -60,6 +62,11 @@ same graph staged on the 48xl (driver 2.31); this box runs aws-neuronx-dkms 2.x.
 2.x.81379.0. The BF16-attention + FP8-FFN block NEFF (`qattnbf16`) failed the same way.
 `deploy/ref2va_3xl.sh` has the residency it needs once the NEFF stages (text encoder and DiT
 parked for the reference encodes).
+
+Server request body (MiniMax-H3 canonical schema `minimax_h3.request/v1`; `task` and `target` are
+required): `{"task": "t2va", "prompt": "...", "target": {"short_edge": 768, "aspect_ratio": "16:9",
+"duration_seconds": 5.0}, "num_inference_steps": 6, "seed": 42}` -> `POST /v1/videos`, then poll
+`GET /v1/videos/{id}` until `completed`.
 
 Run: `deploy/bootstrap_3xl.sh` (image + weights), then `deploy/feas7_3xl.sh` (three requests); the
 quality study is `deploy/quality_3xl.sh`, the block profile `deploy/prof_block_3xl.sh`.
