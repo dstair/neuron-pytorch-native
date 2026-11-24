@@ -22,8 +22,15 @@ This file is the handoff state.
   >110 GB host RAM (OOM-killed walrus_driver) -> per-block compile (27 GB peak); the block NEFF
   holds 7.4 GB of HBM (spill rings 4.9 + scratchpad 2.5) -> the DiT runs alone (text encoder and
   VAE parked on the host); the VAE's all-slot stitch graph needs 27-37 GB HBM at 4 ranks -> per slot.
-- **First DiT denoise on the 3xl completed** (feas5, 5 s t2va, 6 steps): 19.6 min including the
-  one-time trace; warm step time not yet measured. FP8 kernel check at TP4 shapes: all pass
+- **Feasibility PASSED** (`deploy/feas5_3xl.sh`, 5 s t2va 768x1344x124 + audio, 6 steps, seed 42):
+  valid MP4 (124 frames, 5.18 s audio), frames coherent and on-prompt
+  (`s3://dstair-neuron-models-ap-southeast-4/pika-h3-flex-videos/trn2-3xl/`). **Warm 82.0 s a
+  request**: text encode 4.7 s (incl. weight swaps), denoise 65.8 s (~11 s a step), VAE decode
+  10.3 s, audio 0.85 s; the old vLLM-Omni TP4 3xl port took 246 s. Cold first request 1649 s
+  (one-time traces ~15 min a process + compiles); load 484 s. Warm compile cache:
+  `s3://dstair-neuron-models-ap-southeast-4/Pika-H3-Flex-trn2-3xl-fp8/cache/cache_3xl_feas5.tgz`.
+- **Next**: quality vs a BF16 reference (4 seeds, `tools/video_compare.py`), the per-process
+  ~15 min NKI trace at every start (persist the traced configs), speed (profile one warm step). FP8 kernel check at TP4 shapes: all pass
   (`tools/fp8_3xl_check.py`; vs BF16 rel. error 3.6-6.5%, the E4M3 norm).
 
 ## No box
