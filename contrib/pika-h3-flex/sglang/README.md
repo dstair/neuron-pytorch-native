@@ -15,7 +15,8 @@ references** (with their soundtrack). It replaces the vLLM-Omni port in this dir
 
 | config | text enc | denoise | VAE dec | audio | **request** | vs BF16 (4 seeds) |
 |---|---|---|---|---|---|---|
-| **FP8** (DiT FFN + attention, text-encoder MLPs) — `deploy/feas5_3xl.sh` | 4.7 s | 65.8 s (11.0 s/step) | 10.3 s | 0.85 s | **82.0 s** | 18.9 dB, SSIM 0.78 |
+| **FP8** (DiT FFN + attention, text-encoder MLPs) — `deploy/feas7_3xl.sh` | 2.6 s | 64.5 s (10.7 s/step) | 10.3 s | 0.84 s | **78.3 s** | 18.9 dB, SSIM 0.78 |
+| same, first config that ran (`feas5`: DiT parked for the decode, VAE back after every text encode) | 4.7 s | 65.8 s | 10.3 s | 0.85 s | 82.0 s | |
 | BF16 reference (`qref`) | 6.1 s | 76.8 s | 11.8 s | 0.86 s | 95.6 s | — |
 | old vLLM-Omni port, TP4 BF16 | 4.3 s | 221 s | 20.7 s | | 246 s | |
 
@@ -40,7 +41,15 @@ What one 24 GB core forced (each a config switch, default off; CPU tests in `tes
 - Still per process: the runtime loads the 1.4 GB block NEFF (227 MB of SP queue JSON, ~1.8 M PE
   instructions a core, mostly the unrolled 37.7k-row attention) in ~7 min at 0% core utilization.
 
-Run: `deploy/bootstrap_3xl.sh` (image + weights), then `deploy/feas5_3xl.sh` (two requests); the
+Cold start: load 489 s + first request ~500 s (of which ~5 min is the runtime loading the block
+NEFF); a warm request's weight swaps are text encoder in 2.5 s and VAE in 1.6 s
+(`PIKA_PARK_TIMING=1`). Quality A/Bs (4 seeds vs BF16): FP8 text encoder 19.0 dB vs 18.9 with it,
+ConvRot rotation 19.0 dB (no gain, same speed): `results/trn2_3xl_quality_summary.txt`. Block
+profile (`results/trn2_3xl_prof_block_fp8_summary.json`): 209 ms a block (x 50 x 6 = 95% of the
+denoise), MFU 77% (HLO), all engines ~75% busy, attention_cte 141.8 ms of it (68%), throttled to
+~79% of peak on average.
+
+Run: `deploy/bootstrap_3xl.sh` (image + weights), then `deploy/feas7_3xl.sh` (three requests); the
 quality study is `deploy/quality_3xl.sh`, the block profile `deploy/prof_block_3xl.sh`.
 
 ## Results (trn2.48xlarge, 768×1344, 124 frames = 5.2 s @ 24 fps + 32 kHz stereo, warm)
