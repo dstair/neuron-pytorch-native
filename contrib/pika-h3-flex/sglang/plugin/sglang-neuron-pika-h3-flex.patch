@@ -1,5 +1,80 @@
+diff --git a/sglang_neuron/diffusion/attention/cp_attention.py b/sglang_neuron/diffusion/attention/cp_attention.py
+index 6ea8349..62ba9f7 100644
+--- a/sglang_neuron/diffusion/attention/cp_attention.py
++++ b/sglang_neuron/diffusion/attention/cp_attention.py
+@@ -205,6 +205,70 @@ def nki_attention(query, key, value, scale):
+     return _attention_launch(q_3d, k_3d, v_3d).reshape(B, N, D, S_q)
+ 
+ 
++@nki.jit
++def _attention_partial_kernel(q, k, v):
++    """``_attention_kernel`` without the final 1/S: the unnormalized d-major output and, per
++    query row, the softmax's negative max and raw denominator S (``[BN, 128, ceil(S_q/128)]``:
++    row ``g * 128 + p`` at ``[:, p, g]``), for merging attention over key chunks."""
++    return attention_cte(
++        q=q,
++        k=k,
++        v=v,
++        scale=1.0,
++        causal_mask=False,
++        tp_q=True,
++        tp_k=True,
++        tp_out=True,
++        cache_softmax=True,
++        skip_output_normalization=True,
++        softmax_dtype=nl.float32,
++        mm_out_dtype=nl.float32,
++    )
++
++
++_attention_partial_launch = wrap_nki_kernel(_attention_partial_kernel, supported_lnc=(1, 2))
++
++
++def _rows_of(stat: torch.Tensor, rows: int) -> torch.Tensor:
++    """``[BN, 128, G]`` per-query-group statistics as ``[BN, rows]`` (row ``g * 128 + p``)."""
++    return stat.permute(0, 2, 1).reshape(stat.shape[0], -1)[:, :rows]
++
++
++def nki_attention_partial(query, key, value, scale):
++    """``nki_attention`` over a chunk of the keys, unnormalized: ``(out, row_max, row_sum)`` with
++    ``out`` d-major ``[B, N, D, S_q]`` float32 = sum_k exp(s - row_max) v and ``row_max`` /
++    ``row_sum`` ``[B, N, S_q]`` float32. ``merge_attention_partials`` combines chunks exactly."""
++    B, N, S_q, D = query.shape
++    S_k = key.shape[2]
++    if not _can_use_attention_kernel(query, key, value):
++        scores = torch.einsum("bnqd,bnkd->bnqk", query.float() * scale, key.float())
++        row_max = scores.amax(-1)
++        weights = torch.exp(scores - row_max[..., None])
++        out = torch.einsum("bnqk,bnkd->bndq", weights, value.float())
++        return out, row_max, weights.sum(-1)
++    q_3d = (query.reshape(B * N, S_q, D) * scale).contiguous()
++    k_3d = key.reshape(B * N, S_k, D).contiguous()
++    v_3d = value.reshape(B * N, S_k, D).contiguous()
++    out, neg_max, row_sum = _attention_partial_launch(q_3d, k_3d, v_3d)
++    row_max = -_rows_of(neg_max.float(), S_q).reshape(B, N, S_q)
++    row_sum = _rows_of(row_sum.float(), S_q).reshape(B, N, S_q)
++    return out.float().reshape(B, N, D, S_q), row_max, row_sum
++
++
++def merge_attention_partials(partials, dtype):
++    """Exact softmax attention from ``nki_attention_partial`` over disjoint key chunks:
++    sum_j exp(m_j - M) out_j / sum_j exp(m_j - M) S_j, M the rows' overall max. d-major out."""
++    maxes = torch.stack([m for _, m, _ in partials])
++    overall = maxes.amax(0)
++    num, den = None, None
++    for out, m, total in partials:
++        w = torch.exp(m - overall)
++        part = out * w[:, :, None, :]
++        num = part if num is None else num + part
++        den = w * total if den is None else den + w * total
++    return (num / den[:, :, None, :]).to(dtype)
++
++
+ def cp_self_attention(query, key, value, scale, cp_size, cp_group):
+     """Context-parallel self-attention by all-gathering K/V, then local flash attention.
+ 
 diff --git a/sglang_neuron/diffusion/distributed/autoencoders/autoencoder_kl_minimax_h3.py b/sglang_neuron/diffusion/distributed/autoencoders/autoencoder_kl_minimax_h3.py
-index a8760e5..7ffc076 100644
+index a8760e5..5e202c7 100644
 --- a/sglang_neuron/diffusion/distributed/autoencoders/autoencoder_kl_minimax_h3.py
 +++ b/sglang_neuron/diffusion/distributed/autoencoders/autoencoder_kl_minimax_h3.py
 @@ -456,6 +456,32 @@ class _MiniMaxH3VaeExecutor(TiledVaeExecutor):
@@ -133,6 +208,36 @@ index a8760e5..7ffc076 100644
          return self.distributed_executor.execute(
              z,
              DistributedOperator(
+@@ -845,7 +899,28 @@ class DistributedAutoencoderKLMiniMaxH3(NeuronAutoencoderKLMiniMaxH3):
+         )
+ 
+     def _encode_clip(self, x: torch.Tensor) -> torch.Tensor:
+-        """The parent's tiled ``_encode_clip``, with the moments on every rank's host."""
++        """The parent's tiled ``_encode_clip``, with the moments on every rank's host.
++
++        ``PIKA_VAE_ENCODE_TILE=N`` (pixels): a video clip (more than one frame) encodes in N x N
++        tiles with N / 4 overlap instead of 256 / 64. On a trn2.3xlarge the 17-frame 256-pixel
++        FP32 encoder NEFF fails to stage on the cores ("Failed to create logical core info"), in
++        the 4-rank process only."""
++        import os
++
++        tile = int(os.environ.get("PIKA_VAE_ENCODE_TILE", "0"))
++        if tile and x.shape[2] > 1:
++            saved = (self.tile_sample_min_height, self.tile_sample_min_width,
++                     self.tile_sample_min_overlap_height, self.tile_sample_min_overlap_width)
++            self.tile_sample_min_height = self.tile_sample_min_width = tile
++            self.tile_sample_min_overlap_height = self.tile_sample_min_overlap_width = tile // 4
++            try:
++                return self._encode_clip_tiled(x)
++            finally:
++                (self.tile_sample_min_height, self.tile_sample_min_width,
++                 self.tile_sample_min_overlap_height, self.tile_sample_min_overlap_width) = saved
++        return self._encode_clip_tiled(x)
++
++    def _encode_clip_tiled(self, x: torch.Tensor) -> torch.Tensor:
+         if self._compiled_encoder is None or not self.is_distributed_enabled():
+             return super()._encode_clip(x)
+         executor = self.distributed_executor
 diff --git a/sglang_neuron/diffusion/distributed/autoencoders/tiled_vae_executor.py b/sglang_neuron/diffusion/distributed/autoencoders/tiled_vae_executor.py
 index fa68c9b..df73b1e 100644
 --- a/sglang_neuron/diffusion/distributed/autoencoders/tiled_vae_executor.py
@@ -1091,7 +1196,7 @@ index fdb0b46..2d3a520 100644
 +        dist.broadcast(result, src=ranks[last], group=cpu_group, async_op=True).wait(timeout)
 +        return from_wire(result)
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
-index f058909..ee58f92 100644
+index f058909..06fb229 100644
 --- a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
 +++ b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
 @@ -7,6 +7,7 @@ rank's CP slice of the packed sequence, 1/TP of it per rank under ``tp_sequence_
@@ -1126,7 +1231,7 @@ index f058909..ee58f92 100644
  
  _FP32_MODULES = frozenset(DiffusersMiniMaxH3Transformer3DModel._keep_in_fp32_modules)
  
-@@ -90,6 +108,32 @@ class MiniMaxH3Config:
+@@ -90,6 +108,42 @@ class MiniMaxH3Config:
      tp_sequence_parallel: bool = True
      # Reuse a schedule's block_modulations across requests (NeuronMiniMaxH3Model.denoise).
      adaln_cache: bool = True
@@ -1156,10 +1261,20 @@ index f058909..ee58f92 100644
 +    # attention_cte at a TP4 5 s request's 37.7k rows is ~90% of the block NEFF (227 MB of SP
 +    # queue JSON, 4.9 GB of DMA rings, a ~5 min load); a 2-head graph is a seventh of it. 0: off.
 +    attention_heads_per_call: int = 0
++    # With ``attention_heads_per_call``: each call also takes at most this many query rows (equal
++    # chunks, the last padded by repeating; every chunk attends to all keys, so the split is
++    # exact). A ref2va request's ~81.6k-row attention NEFF fails to stage on a trn2.3xlarge core
++    # at any head count while 73.4k stages. 0: all rows.
++    attention_query_rows_per_call: int = 0
++    # With ``attention_heads_per_call``: the keys in chunks of at most this many rows, one
++    # unnormalized attention call each (``nki_attention_partial``), merged exactly by their
++    # softmax statistics. The attention NEFF's instruction stream grows with the key count, and
++    # past ~73k keys it fails to stage on a trn2.3xlarge core. 0: all keys in one call.
++    attention_kv_rows_per_call: int = 0
  
      def __post_init__(self):
          assert 2 * MINIMAX_H3_MODALITY_NUM * self.rope_freq_dim <= self.attention_head_dim
-@@ -119,6 +163,41 @@ class MiniMaxH3SwiGLU(nn.Module):
+@@ -119,6 +173,41 @@ class MiniMaxH3SwiGLU(nn.Module):
          self.down_proj_weight = nn.Parameter(torch.empty(inner_per_rank, dim))
          set_weight_loader(self.down_proj_weight, row_weight_loader(inner_per_rank, tp_size))
  
@@ -1201,7 +1316,7 @@ index f058909..ee58f92 100644
      def forward(self, x: torch.Tensor, sp_lengths: tuple[int, int] | None = None) -> torch.Tensor:
          # SP: rows are independent, so the padded gathered rows go through untrimmed.
          if sp_lengths is not None:
-@@ -126,6 +205,9 @@ class MiniMaxH3SwiGLU(nn.Module):
+@@ -126,6 +215,9 @@ class MiniMaxH3SwiGLU(nn.Module):
          shape = x.shape
          x = x.reshape(-1, shape[-1])
          num_rows = x.shape[0]
@@ -1211,7 +1326,7 @@ index f058909..ee58f92 100644
          # The mlp CTE kernel splits the rows over the LNC cores and fails validation when they do
          # not divide, which its eligibility check misses (the refiner's and an unsplit
          # sequence's rows can be odd). Pad, then drop the pad rows.
-@@ -196,12 +278,97 @@ class MiniMaxH3Attention(nn.Module):
+@@ -196,12 +288,97 @@ class MiniMaxH3Attention(nn.Module):
  
          self.scale = 1.0 / (head_dim**0.5)
          self.ring_bound_holds = True
@@ -1309,7 +1424,7 @@ index f058909..ee58f92 100644
      def forward(
          self,
          hidden_states: torch.Tensor,
-@@ -217,7 +384,7 @@ class MiniMaxH3Attention(nn.Module):
+@@ -217,7 +394,7 @@ class MiniMaxH3Attention(nn.Module):
              )
          # A matmul: the fused width (3 x 7168 / TP) does not fit vn.functional.qkv_proj's NKI
          # kernel in SBUF at any TP size the 56 heads allow on 64 cores.
@@ -1318,7 +1433,7 @@ index f058909..ee58f92 100644
          q, k, v = (
              t.unflatten(2, (self.num_heads, self.head_dim))
              for t in torch.tensor_split(qkv, self.qkv_split, dim=-1)
-@@ -231,31 +398,24 @@ class MiniMaxH3Attention(nn.Module):
+@@ -231,31 +408,24 @@ class MiniMaxH3Attention(nn.Module):
              q = _apply_rotary_emb(q, cos, sin)
              k = _apply_rotary_emb(k, cos, sin)
  
@@ -1367,7 +1482,7 @@ index f058909..ee58f92 100644
          if sp_lengths is not None:
              return sp_exit(out, self.tp_group, self.tp_size, True, sp_lengths[1])
          return sp_exit(out, self.tp_group, self.tp_size, False)
-@@ -356,6 +516,35 @@ def _local_rows(
+@@ -356,6 +526,35 @@ def _local_rows(
      return cp_rows, cp_start + sp_rows, (cp_len, padded_len)
  
  
@@ -1403,7 +1518,7 @@ index f058909..ee58f92 100644
  def _packed_sources(
      text_indices: torch.Tensor, video_indices: torch.Tensor, audio_indices: torch.Tensor
  ) -> torch.Tensor:
-@@ -416,6 +605,8 @@ class MiniMaxH3Block(nn.Module):
+@@ -416,6 +615,8 @@ class MiniMaxH3Block(nn.Module):
              row_indices=adaln_indices,
          )
          attn_out = self.attn(h, rotary_emb, kv_valid, num_pad, sp_lengths)
@@ -1412,7 +1527,7 @@ index f058909..ee58f92 100644
          hidden_states, h = adaln_modulate(
              attn_out,
              self._mul(self.norm2, scale_mlp),
-@@ -425,12 +616,49 @@ class MiniMaxH3Block(nn.Module):
+@@ -425,12 +626,49 @@ class MiniMaxH3Block(nn.Module):
              residual=hidden_states,
              gate=gate_msa,
              row_indices=adaln_indices,
@@ -1462,7 +1577,7 @@ index f058909..ee58f92 100644
      @staticmethod
      def _mul(norm, scale):
          """``norm``'s gain folded into ``1 + scale``: the kernel's RMSNorm has no weight."""
-@@ -516,6 +744,9 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -516,6 +754,9 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          self.transformer_blocks = nn.ModuleList(
              [MiniMaxH3Block(cfg) for _ in range(cfg.num_layers)]
          )
@@ -1472,7 +1587,7 @@ index f058909..ee58f92 100644
  
          self.norm_out = MiniMaxH3AdaLayerNormOut(
              hidden_size=dim, time_embed_dim=cfg.time_embed_dim, eps=cfg.final_norm_eps
-@@ -548,10 +779,121 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -548,10 +789,169 @@ class MiniMaxH3Transformer3DModel(nn.Module):
              raise ValueError(
                  f"`position_ids` must be (seq_len, 3), got {list(position_ids.shape)}."
              )
@@ -1496,7 +1611,7 @@ index f058909..ee58f92 100644
 +                q, k, v = self._compiled_pre(tensors, hidden_states, modulation, adaln_indices, rotary_emb, sp_lengths)
 +                group = self.config.attention_heads_per_call
 +                parts = [
-+                    self._compiled_attn(q[:, a : a + group], k[:, a : a + group], v[:, a : a + group])
++                    self._attend_rows(q[:, a : a + group], k[:, a : a + group], v[:, a : a + group])
 +                    for a in range(0, q.shape[1], group)
 +                ]
 +                attn = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
@@ -1552,6 +1667,54 @@ index f058909..ee58f92 100644
 +            self._call_wrappers()[1], tensors, (hidden_states, attn, modulation, adaln_indices, sp_lengths)
 +        )
 +
++    def _attend_rows(self, q, k, v):
++        """``_compiled_attn`` over ``attention_query_rows_per_call`` query rows at a time: equal
++        chunks (the last one's tail repeats the final row, then is cropped), d-major outputs
++        concatenated along the rows."""
++        kv_limit = self.config.attention_kv_rows_per_call
++        if kv_limit > 0 and k.shape[2] > kv_limit:
++            return self._attend_kv_chunks(q, k, v, kv_limit)
++        rows = q.shape[2]
++        limit = self.config.attention_query_rows_per_call
++        if limit <= 0 or rows <= limit:
++            return self._compiled_attn(q, k, v)
++        count = -(-rows // limit)
++        chunk = -(-rows // count)
++        # Copies (index_select), not views: the compiled graphs take no strided inputs.
++        outs = []
++        for c in range(count):
++            index = torch.arange(c * chunk, (c + 1) * chunk, device=q.device).clamp(max=rows - 1)
++            outs.append(self._compiled_attn(q.index_select(2, index), k, v))
++        out = torch.cat(outs, dim=-1)
++        if count * chunk != rows:
++            out = out.index_select(-1, torch.arange(rows, device=out.device))
++        return out
++
++    def _attend_kv_chunks(self, q, k, v, limit):
++        """Attention over key chunks of at most ``limit`` rows (equal, the last one shorter: no
++        padded key may take softmax mass), merged exactly (``merge_attention_partials``)."""
++        rows = k.shape[2]
++        count = -(-rows // limit)
++        chunk = -(-rows // count)
++        partials = []
++        for c in range(count):
++            index = torch.arange(c * chunk, min(rows, (c + 1) * chunk), device=k.device)
++            partials.append(self._compiled_attn_partial(q, k.index_select(2, index), v.index_select(2, index)))
++        return self._compiled_attn_merge(partials, q.dtype)
++
++    def _attn_partial_call(self, q, k, v):
++        from sglang_neuron.diffusion.attention.cp_attention import nki_attention_partial
++
++        return nki_attention_partial(q, k, v, self._block_template().attn.scale)
++
++    def _attn_merge_call(self, partials, dtype):
++        from sglang_neuron.diffusion.attention.cp_attention import merge_attention_partials
++
++        return merge_attention_partials(partials, dtype)
++
++    _compiled_attn_partial = None
++    _compiled_attn_merge = None
++
 +    def _attn_call(self, q, k, v):
 +        """Non-causal attention over one head group, head-major ``[B, g, S, D]`` in, d-major
 +        ``[B, g, D, S]`` out (as ``MiniMaxH3Attention._gathered`` at CP 1)."""
@@ -1595,7 +1758,7 @@ index f058909..ee58f92 100644
          if num_pad:
              position_ids = F.pad(position_ids, (0, 0, 0, num_pad))
          # Rank tensors, not ints, so every rank traces the same graph.
-@@ -562,7 +904,7 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -562,7 +962,7 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          if self.sequence_parallel:
              tp_rank = self.tp_coord.rank_in_group_tensor.to(torch.int64)
          # RoPE covers the CP slice attention runs on; the blocks carry `rows`, 1/TP of it under SP.
@@ -1604,7 +1767,7 @@ index f058909..ee58f92 100644
              position_ids.shape[0], position_ids.device, self.cp_size, cp_rank, self.tp_size, tp_rank
          )
          kv_valid = None
-@@ -586,25 +928,31 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -586,25 +986,31 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          temb = self.time_proj(timestep)
          temb = self.time_embedder(temb.to(self.time_embedder.linear_1.weight.dtype))
  
@@ -1649,7 +1812,7 @@ index f058909..ee58f92 100644
              self.proj_out.weight.dtype
          )
          output = torch.cat(
-@@ -617,12 +965,7 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -617,12 +1023,7 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          video_output, audio_output = output.split(
              [self.proj_out.out_features, self.audio_proj_out.out_features], dim=-1
          )
@@ -1663,7 +1826,7 @@ index f058909..ee58f92 100644
  
      def _embed_rows(self, sources, text_embeds, video, audio) -> torch.Tensor:
          """``cat([text_embeds, proj_in(video), audio_proj_in(audio)], dim=1)[:, sources]``,
-@@ -652,7 +995,11 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -652,7 +1053,11 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          corrupts the result (NaN, no error). One tensor per block: slicing one tensor inside
          the DiT graph gives each block its own offsets, so the blocks do not share one compiled
          body and the NEFF grows ~10x, past what fits in HBM next to the VAE.
@@ -1675,7 +1838,7 @@ index f058909..ee58f92 100644
          temb = self.time_proj(timestep)
          temb = self.time_embedder(temb.to(self.time_embedder.linear_1.weight.dtype))
          adalns = [block.adaln_proj for block in self.transformer_blocks]
-@@ -664,10 +1011,101 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -664,10 +1069,106 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          # Own buffers, not views of one.
          return tuple(per_block[:, index].contiguous() for index in range(len(adalns)))
  
@@ -1765,6 +1928,11 @@ index f058909..ee58f92 100644
 +                    ("_attn_call", "_compiled_attn", "attn"),
 +                    ("_block_post_call", "_compiled_post", "block_post"),
 +                ]
++                if self.config.attention_kv_rows_per_call > 0:
++                    graphs += [
++                        ("_attn_partial_call", "_compiled_attn_partial", "attn_partial"),
++                        ("_attn_merge_call", "_compiled_attn_merge", "attn_merge"),
++                    ]
 +            else:
 +                graphs.append(("_block_call", "_compiled_block", "block"))
 +            for attr, target, suffix in graphs:
@@ -1779,7 +1947,7 @@ index f058909..ee58f92 100644
          kwargs = dict(kwargs)
          options = kwargs.pop("options", None) or {}
          model_name = options.get("model_name", "minimax_h3_transformer")
-@@ -679,6 +1117,33 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -679,6 +1180,33 @@ class MiniMaxH3Transformer3DModel(nn.Module):
              **kwargs,
          )
  
@@ -1813,7 +1981,7 @@ index f058909..ee58f92 100644
      def load_weights(
          self,
          model_name_or_path: str,
-@@ -728,3 +1193,16 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -728,3 +1256,16 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          exact = [i for i, b in enumerate(self.transformer_blocks) if not b.attn.ring_bound_holds]
          if self.cp_size > 1 and exact:
              logger.info("Blocks %s attend over gathered K/V: the ring bound does not hold.", exact)
@@ -2728,10 +2896,10 @@ index 0000000..7cd75bf
 +        return video_rows, audio_rows, step_marks
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex_ref2va.py b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex_ref2va.py
 new file mode 100644
-index 0000000..dd40bf6
+index 0000000..710d751
 --- /dev/null
 +++ b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex_ref2va.py
-@@ -0,0 +1,608 @@
+@@ -0,0 +1,633 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Pika H3 Flex ref2va (multimodal references to video + audio) on Neuron.
 +
@@ -3023,6 +3191,9 @@ index 0000000..dd40bf6
 +    # a ~30 min DiT reload (``unload_neffs``), so instead the text encoder's weights wait on the
 +    # host during the DiT, and the VAE's during the next text encode.
 +    park_text_encoder_above_rows = 85_000
++    # Encode the references (VAE) before the text encoder runs (``residency``; a trn2.3xlarge).
++    encode_references_first = False
++    RESIDENCY_KEYS = NeuronPikaH3FlexModel.RESIDENCY_KEYS + ("encode_references_first",)
 +
 +    def __init__(self, model_path: str, *, adapter_path: str | None = None, **kwargs):
 +        super().__init__(
@@ -3200,26 +3371,48 @@ index 0000000..dd40bf6
 +        references = normalize_references(references, height, width, num_frames)
 +
 +        marks = StageMarks(device_events=self.is_output_rank)
-+        text_start = marks.mark()
 +        if self.park_transformer_during_encode:
 +            # The reference encodes' NEFFs (the VAE encoder's at video clips) fail to stage
 +            # beside a resident DiT on a trn2.3xlarge core; it returns for the denoise.
 +            self._park("transformer")
-+        if self._long_dit_resident:
-+            # A long DiT's NEFF stays loaded (~10 GB of spill rings an HBM): only the text
-+            # encoder's weights are on the device while it runs.
-+            self._park("vae")
-+        self._unpark("text_encoder")
-+        prompt_embeds, text_token_tags = self.encode_ref2va_prompt(prompt, references)
-+        vae_encode_start = marks.mark()
-+        if self.park_text_encoder_above_rows == 0:
-+            # Every request parks it (a trn2.3xlarge: the text encoder, DiT and VAE together
-+            # exceed a core): before the VAE returns for the reference encodes.
-+            self._park("text_encoder")
-+            self._long_dit_resident = True
-+        self._unpark("vae")
-+        condition_latents, audio_condition_latents = self.encode_references(references)
-+        vae_encode_end = marks.mark()
++        if self.encode_references_first:
++            # The VAE encoder's video-clip NEFF fails to stage ("Failed to create logical core
++            # info") once the text encoder's video-vision NEFFs are loaded on a trn2.3xlarge
++            # core, and stages fine before them; a staged NEFF stays loaded. The encodes are
++            # independent (the reference latents take no draw from the request's generator).
++            if self.park_text_encoder_above_rows == 0:
++                self._park("text_encoder")
++            self._unpark("vae")
++            vae_encode_start = marks.mark()
++            condition_latents, audio_condition_latents = self.encode_references(references)
++            vae_encode_end = marks.mark()
++            if self._long_dit_resident:
++                self._park("vae")
++            self._unpark("text_encoder")
++            text_start = marks.mark()
++            prompt_embeds, text_token_tags = self.encode_ref2va_prompt(prompt, references)
++            text_end = marks.mark()
++            if self.park_text_encoder_above_rows == 0:
++                self._park("text_encoder")
++                self._long_dit_resident = True
++            self._unpark("vae")
++        else:
++            text_start = marks.mark()
++            if self._long_dit_resident:
++                # A long DiT's NEFF stays loaded (~10 GB of spill rings an HBM): only the text
++                # encoder's weights are on the device while it runs.
++                self._park("vae")
++            self._unpark("text_encoder")
++            prompt_embeds, text_token_tags = self.encode_ref2va_prompt(prompt, references)
++            vae_encode_start = text_end = marks.mark()
++            if self.park_text_encoder_above_rows == 0:
++                # Every request parks it (a trn2.3xlarge: the text encoder, DiT and VAE together
++                # exceed a core): before the VAE returns for the reference encodes.
++                self._park("text_encoder")
++                self._long_dit_resident = True
++            self._unpark("vae")
++            condition_latents, audio_condition_latents = self.encode_references(references)
++            vae_encode_end = marks.mark()
 +
 +        layout = MiniMaxH3Ref2VAPrepareLayoutStep.build_ref2va_packed_sequence(
 +            text_token_tags,
@@ -3292,7 +3485,7 @@ index 0000000..dd40bf6
 +        step_seconds = [marks.seconds(a, b) for a, b in zip(step_marks, step_marks[1:])]
 +        kinds = [reference.kind + ("+audio" if reference.has_audio and reference.kind != "audio" else "") for reference in references]
 +        metrics = {
-+            "text_encode_seconds": marks.seconds(text_start, vae_encode_start),
++            "text_encode_seconds": marks.seconds(text_start, text_end),
 +            "vae_encode_seconds": marks.seconds(vae_encode_start, vae_encode_end),
 +            "denoise_seconds": marks.seconds(denoise_start, decode_start),
 +            "denoise_step_seconds": step_seconds,
@@ -4679,10 +4872,10 @@ index 0000000..0fe9497
 +    assert len(values) <= 40
 diff --git a/tests/test_dit_per_block.py b/tests/test_dit_per_block.py
 new file mode 100644
-index 0000000..75e349e
+index 0000000..3e1f879
 --- /dev/null
 +++ b/tests/test_dit_per_block.py
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,132 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""CPU checks of the DiT's ``compile_per_block`` path: the prologue / shared-block / epilogue
 +split computes exactly the whole forward, eagerly and under Dynamo (one block graph for every
@@ -4782,6 +4975,39 @@ index 0000000..75e349e
 +    assert [c.frame_count for c in counters] == [1, 1, 1], [c.frame_count for c in counters]
 +    for w, s in zip(whole, split, strict=True):
 +        torch.testing.assert_close(s, w)
++
++
++def test_attention_query_row_chunks_match_whole(monkeypatch):
++    """``attention_query_rows_per_call``: query-row chunks (uneven: padded, then cropped) give the
++    whole attention exactly."""
++    model, _ = _build(monkeypatch, [0], 0)
++    model.build_adaln_table([0.25, 0.5])
++    inputs = _inputs(model)
++    whole = _run(model, inputs)
++    model.config.attention_heads_per_call = 1
++    model.config.attention_query_rows_per_call = 8  # 21 rows -> 3 chunks of 7
++    model._compiled_pre, model._compiled_attn, model._compiled_post = (
++        model._block_pre_call, model._attn_call, model._block_post_call)
++    split = _run(model, inputs)
++    for w, s in zip(whole, split, strict=True):
++        torch.testing.assert_close(s, w)
++
++
++def test_attention_kv_chunks_match_whole(monkeypatch):
++    """``attention_kv_rows_per_call``: unnormalized attention over key chunks (uneven: no padded
++    keys) merged by their softmax statistics is the whole attention."""
++    model, _ = _build(monkeypatch, [0], 0)
++    model.build_adaln_table([0.25, 0.5])
++    inputs = _inputs(model)
++    whole = _run(model, inputs)
++    model.config.attention_heads_per_call = 1
++    model.config.attention_kv_rows_per_call = 8  # 21 keys -> 3 chunks of 7
++    model._compiled_pre, model._compiled_attn, model._compiled_post = (
++        model._block_pre_call, model._attn_call, model._block_post_call)
++    model._compiled_attn_partial, model._compiled_attn_merge = model._attn_partial_call, model._attn_merge_call
++    split = _run(model, inputs)
++    for w, s in zip(whole, split, strict=True):
++        torch.testing.assert_close(s, w, rtol=2e-5, atol=2e-5)
 diff --git a/tests/test_fp8_linear.py b/tests/test_fp8_linear.py
 new file mode 100644
 index 0000000..3e42b43
