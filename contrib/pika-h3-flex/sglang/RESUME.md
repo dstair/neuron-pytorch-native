@@ -29,8 +29,19 @@ This file is the handoff state.
   10.3 s, audio 0.85 s; the old vLLM-Omni TP4 3xl port took 246 s. Cold first request 1649 s
   (one-time traces ~15 min a process + compiles); load 484 s. Warm compile cache:
   `s3://dstair-neuron-models-ap-southeast-4/Pika-H3-Flex-trn2-3xl-fp8/cache/cache_3xl_feas5.tgz`.
-- **Next**: quality vs a BF16 reference (4 seeds, `tools/video_compare.py`), the per-process
-  ~15 min NKI trace at every start (persist the traced configs), speed (profile one warm step). FP8 kernel check at TP4 shapes: all pass
+- **2026-11-24 (day 2)**, all in README's trn2.3xlarge section:
+  - Quality (`deploy/quality_3xl.sh`, 4 seeds vs BF16): all-FP8 18.9 dB / SSIM 0.78 (unrelated
+    sample 13.1 dB); FP8 text encoder and ConvRot rotation: no measurable effect. The qattnbf16
+    A/B (BF16 attention + FP8 FFN) never ran: its block NEFF failed to stage (NRT_RESOURCE).
+  - Startup: NKI `get_config` results stored on disk (`neuron_api._NkiConfigStore`): a fresh
+    process's first request 1649 -> ~500 s. Load is ~490 s.
+  - Profile (`deploy/prof_block_3xl.sh`): compute-bound block, MFU 77%, attention 68%, throttled.
+  - Best config `deploy/feas8_3xl.sh`: warm 76-80 s (DiT resident through the decode, lazy VAE,
+    `attention_heads_per_call: 2`). 10 s t2va warm 251.5 s; fl2va warm 91.0 s; ref2va (video
+    ref): the VAE encoder NEFF does not stage beside the DiT -> `park_transformer_during_encode`.
+  - Ideas measured and dropped: VAE tile batching (OOM at batch 2), all components resident (OOM),
+    attention tp_out (same speed). Left: an FP8 linear that takes the d-major attention output
+    (saves its transpose, ~2.4 s a request), FP8 QK/PV attention (PE is the critical path). FP8 kernel check at TP4 shapes: all pass
   (`tools/fp8_3xl_check.py`; vs BF16 rel. error 3.6-6.5%, the E4M3 norm).
 
 ## No box

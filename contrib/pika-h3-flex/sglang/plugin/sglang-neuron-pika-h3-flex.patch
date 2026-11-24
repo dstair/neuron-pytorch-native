@@ -2728,10 +2728,10 @@ index 0000000..7cd75bf
 +        return video_rows, audio_rows, step_marks
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex_ref2va.py b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex_ref2va.py
 new file mode 100644
-index 0000000..0a2f388
+index 0000000..dd40bf6
 --- /dev/null
 +++ b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex_ref2va.py
-@@ -0,0 +1,599 @@
+@@ -0,0 +1,608 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Pika H3 Flex ref2va (multimodal references to video + audio) on Neuron.
 +
@@ -3201,6 +3201,10 @@ index 0000000..0a2f388
 +
 +        marks = StageMarks(device_events=self.is_output_rank)
 +        text_start = marks.mark()
++        if self.park_transformer_during_encode:
++            # The reference encodes' NEFFs (the VAE encoder's at video clips) fail to stage
++            # beside a resident DiT on a trn2.3xlarge core; it returns for the denoise.
++            self._park("transformer")
 +        if self._long_dit_resident:
 +            # A long DiT's NEFF stays loaded (~10 GB of spill rings an HBM): only the text
 +            # encoder's weights are on the device while it runs.
@@ -3208,6 +3212,11 @@ index 0000000..0a2f388
 +        self._unpark("text_encoder")
 +        prompt_embeds, text_token_tags = self.encode_ref2va_prompt(prompt, references)
 +        vae_encode_start = marks.mark()
++        if self.park_text_encoder_above_rows == 0:
++            # Every request parks it (a trn2.3xlarge: the text encoder, DiT and VAE together
++            # exceed a core): before the VAE returns for the reference encodes.
++            self._park("text_encoder")
++            self._long_dit_resident = True
 +        self._unpark("vae")
 +        condition_latents, audio_condition_latents = self.encode_references(references)
 +        vae_encode_end = marks.mark()
