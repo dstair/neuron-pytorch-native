@@ -52,6 +52,15 @@ profile (`results/trn2_3xl_prof_block_fp8_summary.json`): 209 ms a block (x 50 x
 denoise), MFU 77% (HLO), all engines ~75% busy, attention_cte 141.8 ms of it (68%), throttled to
 ~79% of peak on average.
 
+**ref2va (video reference) does not run on this box yet**: the VAE encoder's video-clip NEFF
+(84.7 MB, LNC2 split unevenly: 96 MB of PE instructions on sg00 vs 32 MB on sg01) fails to stage,
+`NMGR:dlr_kelf_stage Failed to create logical core info for subgraph 0 to 1` / NRT_RESOURCE in
+`nrt_load_util`, also with every other NEFF unloaded and the DiT parked (no HBM pressure). The
+same graph staged on the 48xl (driver 2.31); this box runs aws-neuronx-dkms 2.x.12078.0 / runtime
+2.x.81379.0. The BF16-attention + FP8-FFN block NEFF (`qattnbf16`) failed the same way.
+`deploy/ref2va_3xl.sh` has the residency it needs once the NEFF stages (text encoder and DiT
+parked for the reference encodes).
+
 Run: `deploy/bootstrap_3xl.sh` (image + weights), then `deploy/feas7_3xl.sh` (three requests); the
 quality study is `deploy/quality_3xl.sh`, the block profile `deploy/prof_block_3xl.sh`.
 
