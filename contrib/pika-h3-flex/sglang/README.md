@@ -9,6 +9,40 @@ It covers t2va, fl2va (first/last keyframes), **15 s** clips and **ref2va with v
 references** (with their soundtrack). It replaces the vLLM-Omni port in this directory
 (`../deploy/apply_*.py`) for those tasks, and is **about 3–10× faster per request**.
 
+## trn2.3xlarge (1 Trainium2, 4 logical cores, TP4), 2026-11-24
+
+5 s t2va (768×1344×124 + audio), 6 steps, warm, server-style (MP4 written in the stage):
+
+| config | text enc | denoise | VAE dec | audio | **request** | vs BF16 (4 seeds) |
+|---|---|---|---|---|---|---|
+| **FP8** (DiT FFN + attention, text-encoder MLPs) — `deploy/feas5_3xl.sh` | 4.7 s | 65.8 s (11.0 s/step) | 10.3 s | 0.85 s | **82.0 s** | 18.9 dB, SSIM 0.78 |
+| BF16 reference (`qref`) | 6.1 s | 76.8 s | 11.8 s | 0.86 s | 95.6 s | — |
+| old vLLM-Omni port, TP4 BF16 | 4.3 s | 221 s | 20.7 s | | 246 s | |
+
+Two unrelated BF16 samples of the same prompt score 12.2 dB / SSIM 0.64; the 48xl's FP8-FFN-only
+was 17.9–18.4 dB. FP8 keeps the sample: same composition, pose, motion and light on every seed
+(`results/trn2_3xl_ref_vs_fp8_4seeds.jpg`, BF16 rows above FP8 rows). Per chip, 82 chip-seconds a
+request vs the 48xl's ~112.
+
+What one 24 GB core forced (each a config switch, default off; CPU tests in `tests/`):
+- **Weights**: `adaln_table` (the 50 blocks' 26 GB of AdaLN projections become a 0.12 GB host table
+  of 13 timesteps: Pika's schedules are fixed), `fp8_attn`, `text_encoder_fp8` (SwiGLU MLPs).
+- **Host RAM at compile**: the whole-DiT graph needs >110 GB in neuronx-cc (124 GB host) ->
+  `compile_per_block` (prologue, ONE shared block graph via `functional_call`, epilogue; 27 GB).
+- **HBM**: the block NEFF holds 7.4 GB (DMA spill 4.9 + scratchpad 2.5), so the DiT runs alone:
+  `residency` parks the text encoder and VAE on the host during the DiT and the DiT during the
+  decode (parking moves buffers too: the packed FP8 weights are buffers); `PIKA_HOST_COPY_DIR`
+  puts the copies on the NVMe. The VAE merge runs one graph per column slot past 4 slots a rank.
+- **Trace time**: Dynamo ignores `functools.cache`, so every FP8 call site re-registered and
+  re-traced its NKI kernel (~1000 traces a DiT, also on the 48xl): the v2 launcher is a module
+  global and `get_config` is memoized per kernel, shape and constants, and stored on disk under
+  the NEFF cache (`_NkiConfigStore`): a new process's first request 1341 s -> 577 s.
+- Still per process: the runtime loads the 1.4 GB block NEFF (227 MB of SP queue JSON, ~1.8 M PE
+  instructions a core, mostly the unrolled 37.7k-row attention) in ~7 min at 0% core utilization.
+
+Run: `deploy/bootstrap_3xl.sh` (image + weights), then `deploy/feas5_3xl.sh` (two requests); the
+quality study is `deploy/quality_3xl.sh`, the block profile `deploy/prof_block_3xl.sh`.
+
 ## Results (trn2.48xlarge, 768×1344, 124 frames = 5.2 s @ 24 fps + 32 kHz stereo, warm)
 
 | Workload | vLLM-Omni port (TP=8, 8 cores) | **SGLang-Neuron (TP8×CP8, 64 cores)** |

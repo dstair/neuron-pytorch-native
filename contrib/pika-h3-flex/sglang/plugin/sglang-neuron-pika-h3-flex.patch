@@ -1802,10 +1802,10 @@ index d36c616..1c9a5f9 100644
  
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py
 new file mode 100644
-index 0000000..65f2215
+index 0000000..7cd75bf
 --- /dev/null
 +++ b/sglang_neuron/diffusion/models/minimax_h3/pika_h3_flex.py
-@@ -0,0 +1,752 @@
+@@ -0,0 +1,781 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Pika H3 Flex (``Pika-Labs/Pika-H3-Flex``) t2va and fl2va on Neuron.
 +
@@ -1831,6 +1831,7 @@ index 0000000..65f2215
 +import json
 +import logging
 +import os
++import time
 +
 +import torch
 +import torch.distributed as dist
@@ -2096,7 +2097,11 @@ index 0000000..65f2215
 +            layout.append((key, offset, param.shape, param.dtype, nbytes))
 +            offset += -(-nbytes // 64) * 64
 +        tag = os.environ.get("PIKA_SHM_TAG", str(os.getppid()))
-+        self.path = f"/dev/shm/pika-{tag}-{name}-{share_key}.bin"
++        # PIKA_HOST_COPY_DIR: a file system for the copies other than /dev/shm, e.g. the NVMe
++        # instance store: file-backed pages the kernel can drop and re-read, not RAM the copies
++        # pin (a trn2.3xlarge's BF16 text encoder + DiT copies are ~95 GB of its 124 GB).
++        root = os.environ.get("PIKA_HOST_COPY_DIR", "/dev/shm")
++        self.path = os.path.join(root, f"pika-{tag}-{name}-{share_key}.bin")
 +        if writer:
 +            with torch.inference_mode(False), torch.no_grad():
 +                buffer = torch.from_file(self.path + ".tmp", shared=True, size=offset, dtype=torch.uint8)
@@ -2159,6 +2164,11 @@ index 0000000..65f2215
 +    # the VAE together past one HBM (a trn2.3xlarge at TP4); the first text encode then needs no
 +    # swap, and the VAE moves in for the keyframe encodes, the DiT and the decode.
 +    park_vae_at_load = False
++    # Components (``text_encoder``, ``transformer``, ``vae``) whose weights start on the host
++    # (``_place``); with BF16 weights a trn2.3xlarge core holds one of them at a time.
++    park_at_load: tuple = ()
++    # Before the text encode, the DiT's weights step out (and come back for the denoise).
++    park_transformer_during_encode = False
 +    place_after_load = True
 +    # ``residency`` (``--pipeline-config``) may override these.
 +    RESIDENCY_KEYS = (
@@ -2167,6 +2177,8 @@ index 0000000..65f2215
 +        "unload_neffs_above_rows",
 +        "park_text_encoder_above_rows",
 +        "park_vae_at_load",
++        "park_at_load",
++        "park_transformer_during_encode",
 +    )
 +
 +    def __init__(
@@ -2249,12 +2261,11 @@ index 0000000..65f2215
 +    def _place(self, name: str) -> None:
 +        """``park_vae_at_load``: the VAE's buffers go to the device and its parameters to their
 +        host copy (``_park``), so ``_unpark`` brings it in whole. Everything else as the base."""
-+        if name == "vae" and self.park_vae_at_load and self.vae is not None:
-+            for module in self.vae.modules():
-+                for key, buffer in module._buffers.items():
-+                    if buffer is not None:
-+                        module._buffers[key] = buffer.to(self.device)
-+            self._park("vae")
++        parked = set(self.park_at_load) | ({"vae"} if self.park_vae_at_load else set())
++        if name in parked and getattr(self, name) is not None:
++            # Parameters and buffers both go to the host copy (``_park``); ``_unpark`` brings
++            # the whole module to the device.
++            self._park(name)
 +            trim_host_memory()
 +            return
 +        super()._place(name)
@@ -2271,6 +2282,8 @@ index 0000000..65f2215
 +        """The text encode with its weights on the device: after a request that parked them for
 +        its DiT, they come back first (and the VAE's step out, beside a long DiT's NEFF), then the
 +        VAE's return for the keyframe encodes and the DiT."""
++        if self.park_transformer_during_encode:
++            self._park("transformer")
 +        if "text_encoder" in self._parked:
 +            if self._long_dit_resident:
 +                self._park("vae")
@@ -2283,7 +2296,10 @@ index 0000000..65f2215
 +                # returns, which on a trn2.3xlarge does not fit beside the BF16 text encoder.
 +                self._park("text_encoder")
 +                self._long_dit_resident = True
-+            self._unpark("vae")
++            # A VAE the DiT parks anyway (``park_vae_above_rows`` 0) returns only where it is
++            # used: the keyframe encodes (``encode_keyframe``) and the decode.
++            if self.park_vae_above_rows != 0:
++                self._unpark("vae")
 +
 +    def compile_denoise_update(self, *args, **kwargs):
 +        """Compile ``renoise_update``: eager device ops each launch a graph of their own."""
@@ -2294,6 +2310,7 @@ index 0000000..65f2215
 +
 +    def encode_keyframe(self, keyframe, latent_height, latent_width) -> torch.Tensor:
 +        """MiniMax-H3's keyframe condition rounded to bfloat16 (``bf16_conditioning_v1``)."""
++        self._unpark("vae")
 +        condition = super().encode_keyframe(keyframe, latent_height, latent_width)
 +        return condition.to(torch.bfloat16).to(torch.float32)
 +
@@ -2334,6 +2351,7 @@ index 0000000..65f2215
 +        module = getattr(self, name)
 +        if module is None or name in self._parked:
 +            return
++        start = time.perf_counter()
 +        copy = self._host_copies.get(name)
 +        if copy is None:
 +            copy = self._host_copies[name] = SharedHostCopy(name, module, self._share_key(name))
@@ -2344,15 +2362,26 @@ index 0000000..65f2215
 +                param.data = copy.tensors[key]
 +        self._parked.add(name)
 +        torch.neuron.empty_cache()
++        self._log_swap("park", name, start)
++
++    def _log_swap(self, kind: str, name: str, start: float) -> None:
++        """PIKA_PARK_TIMING=1: each park / unpark's host time on the output rank (an unpark
++        synchronizes on its copies)."""
++        if os.environ.get("PIKA_PARK_TIMING") == "1" and self.is_output_rank:
++            if kind == "unpark":
++                torch.neuron.synchronize()
++            logger.info("Pika: %s %s %.0f ms", kind, name, 1e3 * (time.perf_counter() - start))
 +
 +    def _unpark(self, name: str) -> None:
 +        if name not in self._parked:
 +            return
++        start = time.perf_counter()
 +        module = getattr(self, name)
 +        with torch.inference_mode(False), torch.no_grad():
 +            for key, param in _parkable_tensors(module):
 +                param.data = self._host_copies[name].tensors[key].to(self.device)
 +        self._parked.discard(name)
++        self._log_swap("unpark", name, start)
 +
 +    def _share_key(self, name: str) -> str:
 +        """Which ranks hold the same ``name`` weights: the VAE everywhere, a DiT shard per TP rank,
@@ -3164,7 +3193,7 @@ index 0000000..0a2f388
 +            return partition
 +    return "fl2va"
 diff --git a/sglang_neuron/diffusion/neuron_api.py b/sglang_neuron/diffusion/neuron_api.py
-index 140f8db..3371d71 100644
+index 140f8db..19d070e 100644
 --- a/sglang_neuron/diffusion/neuron_api.py
 +++ b/sglang_neuron/diffusion/neuron_api.py
 @@ -73,6 +73,7 @@ def wrap_nki_kernel(kernel, *, supported_lnc: tuple[int, ...]):
@@ -3175,7 +3204,7 @@ index 140f8db..3371d71 100644
      return nki_wrap_function()(kernel)[lnc]
  
  
-@@ -88,6 +89,82 @@ def wrap_nki_kernel_if_supported(kernel, *, supported_lnc: tuple[int, ...]):
+@@ -88,6 +89,195 @@ def wrap_nki_kernel_if_supported(kernel, *, supported_lnc: tuple[int, ...]):
  def initialize() -> None:
      """Import torch_neuronx, which registers the ``neuron`` device type and ``torch.neuron``."""
      import_module(_TORCH_NEURONX_PACKAGE_MODULE)
@@ -3223,6 +3252,112 @@ index 140f8db..3371d71 100644
 +    return (id(code), repr(func.__defaults__), repr(kwdefaults), type(kernel).__name__, fields, tuple(parts))
 +
 +
++class _NkiConfigStore:
++    """``get_config`` results on disk, so a new process skips the NKI frontend trace of every
++    kernel shape it has seen (a TP4 DiT's first step traces for minutes).
++
++    A config is JSON (``backend_config``) whose kernel binary already lives in NKI's persistent
++    cache (``NKI_COMPILE_CACHE_URL``), plus the output specs; entries are keyed by the kernel's
++    source file (sha256), qualified name and line, the NKI / nkilib / torch-neuronx versions, the
++    LNC and the call's shapes and constants. Stored under the NEFF cache directory
++    (``PIKA_NKI_CONFIG_DIR`` overrides; ``PIKA_NKI_CONFIG_STORE=0`` turns it off), so the
++    compile-cache guard that refuses a cache built from other kernel sources covers it too."""
++
++    def __init__(self, root: str):
++        self.root = root
++        self._versions = None
++        self._file_hashes: dict = {}
++
++    @classmethod
++    def from_env(cls):
++        if os.environ.get("PIKA_NKI_CONFIG_STORE", "1") == "0":
++            return None
++        root = os.environ.get("PIKA_NKI_CONFIG_DIR")
++        if not root:
++            neff = os.environ.get("TORCH_NEURONX_NEFF_CACHE_DIR")
++            if not neff:
++                return None
++            root = os.path.join(neff, "pika_nki_configs")
++        return cls(root)
++
++    def _digest(self, kernel, key) -> str | None:
++        import hashlib
++        from importlib import metadata
++
++        func = getattr(kernel, "func", None)
++        code = getattr(func, "__code__", None)
++        if code is None or not os.path.isfile(code.co_filename):
++            return None
++        source = self._file_hashes.get(code.co_filename)
++        if source is None:
++            with open(code.co_filename, "rb") as f:
++                source = self._file_hashes[code.co_filename] = hashlib.sha256(f.read()).hexdigest()
++        if self._versions is None:
++            versions = []
++            for dist in ("nki", "nkilib", "torch-neuronx", "neuronx-cc"):
++                try:
++                    versions.append(f"{dist}={metadata.version(dist)}")
++                except metadata.PackageNotFoundError:
++                    versions.append(f"{dist}=none")
++            self._versions = ",".join(versions)
++        # The in-process key without its first element (the code object's id).
++        stable = (source, code.co_qualname, code.co_firstlineno, self._versions,
++                  os.environ.get("NEURON_LOGICAL_NC_CONFIG", ""), key[1:])
++        return hashlib.sha256(repr(stable).encode()).hexdigest()
++
++    def load(self, kernel, key):
++        import base64
++        import json
++
++        digest = self._digest(kernel, key)
++        if digest is None:
++            return None
++        path = os.path.join(self.root, digest + ".json")
++        try:
++            with open(path) as f:
++                entry = json.load(f)
++            binary = entry["backend_config"]["klir_binary"]["binary"]
++            if not os.path.isfile(binary):
++                return None
++            from nki.compiler._internal._mlir_libs import _nki
++            from nki.compiler.ncc_driver import FrameworkConfig
++
++            backend_config = entry["backend_config"]
++            return FrameworkConfig(
++                backend_config=backend_config,
++                backend_config_b64=base64.b64encode(json.dumps(backend_config).encode()),
++                output_specs=tuple(_nki.BackendTensorSpec(*spec) for spec in entry["output_specs"]),
++                operand_output_aliases={int(k): v for k, v in entry["operand_output_aliases"].items()},
++                has_collectives=entry["has_collectives"],
++            )
++        except (OSError, ValueError, KeyError, TypeError, ImportError):
++            return None
++
++    def save(self, kernel, key, config) -> None:
++        import json
++
++        digest = self._digest(kernel, key)
++        if digest is None:
++            return
++        try:
++            entry = {
++                "backend_config": config.backend_config,
++                "output_specs": [
++                    [s.name, list(s.shape), s.element_size_bytes, s.dtype] for s in config.output_specs
++                ],
++                "operand_output_aliases": {str(k): v for k, v in config.operand_output_aliases.items()},
++                "has_collectives": config.has_collectives,
++            }
++            os.makedirs(self.root, exist_ok=True)
++            path = os.path.join(self.root, digest + ".json")
++            tmp = f"{path}.{os.getpid()}.tmp"
++            with open(tmp, "w") as f:
++                json.dump(entry, f)
++            os.replace(tmp, path)
++        except (OSError, TypeError, AttributeError):
++            pass
++
++
 +def memoize_nki_kernel_configs() -> None:
 +    """Memoize torch-neuronx's ``get_config`` (the NKI HOP's fake/meta-time kernel compile) per
 +    kernel, shapes, dtypes and constants, within the process.
@@ -3242,13 +3377,20 @@ index 140f8db..3371d71 100644
 +    original = nki_kernel.get_config
 +    memo: dict = {}
 +
++    store = _NkiConfigStore.from_env()
++
 +    def get_config(kernel, **kwargs):
 +        key = _nki_config_key(kernel, kwargs)
 +        if key is None:
 +            return original(kernel, **kwargs)
 +        config = memo.get(key)
++        if config is None and store is not None:
++            config = store.load(kernel, key)
 +        if config is None:
-+            config = memo[key] = original(kernel, **kwargs)
++            config = original(kernel, **kwargs)
++            if store is not None:
++                store.save(kernel, key, config)
++        memo[key] = config
 +        return config
 +
 +    get_config.__wrapped__ = original
