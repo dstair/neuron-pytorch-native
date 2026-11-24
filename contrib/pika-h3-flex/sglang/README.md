@@ -19,6 +19,7 @@ references** (with their soundtrack). It replaces the vLLM-Omni port in this dir
 | same, first config that ran (`feas5`: DiT parked for the decode, VAE back after every text encode) | 4.7 s | 65.8 s | 10.3 s | 0.85 s | 82.0 s | |
 | + `attention_heads_per_call: 2` (`deploy/feas8_3xl.sh`, the current best) | 2.6 s | 62.2-64.4 s | 10.3-12.6 s | 0.84 s | **76.0-80.5 s** | |
 | **10 s** t2va (768×1344×243, ~73k rows), feas8 config (`deploy/t10s_3xl.sh`) | 2.6 s | 221.4 s (36.9 s/step) | 26.1 s | 1.3 s | **251.5 s** | coherent (`results/trn2_3xl_t2va_10s_grid.jpg`) |
+| **fl2va** first + last keyframe, 5 s (41.8k rows; `deploy/fl2va_3xl.sh`) | 3.3 s (+2.1 s keyframe encode) | 74.3 s | 10.3 s | 0.85 s | **91.0 s** | frame 0 / 123 vs keyframes 36.8 / 35.5 dB (`results/trn2_3xl_fl2va_check.jpg`) |
 | BF16 reference (`qref`) | 6.1 s | 76.8 s | 11.8 s | 0.86 s | 95.6 s | — |
 | old vLLM-Omni port, TP4 BF16 | 4.3 s | 221 s | 20.7 s | | 246 s | |
 
