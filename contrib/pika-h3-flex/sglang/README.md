@@ -54,14 +54,23 @@ profile (`results/trn2_3xl_prof_block_fp8_summary.json`): 209 ms a block (x 50 x
 denoise), MFU 77% (HLO), all engines ~75% busy, attention_cte 141.8 ms of it (68%), throttled to
 ~79% of peak on average.
 
-**ref2va (video reference) does not run on this box yet**: the VAE encoder's video-clip NEFF
-(84.7 MB, LNC2 split unevenly: 96 MB of PE instructions on sg00 vs 32 MB on sg01) fails to stage,
-`NMGR:dlr_kelf_stage Failed to create logical core info for subgraph 0 to 1` / NRT_RESOURCE in
-`nrt_load_util`, also with every other NEFF unloaded and the DiT parked (no HBM pressure). The
-same graph staged on the 48xl (driver 2.31); this box runs aws-neuronx-dkms 2.x.12078.0 / runtime
-2.x.81379.0. The BF16-attention + FP8-FFN block NEFF (`qattnbf16`) failed the same way.
-`deploy/ref2va_3xl.sh` has the residency it needs once the NEFF stages (text encoder and DiT
-parked for the reference encodes).
+**ref2va (video reference)**: works with a **3 s video+audio reference** (58.2k rows; warm
+**188.5 s**: reference encode 27.2 s, denoise 140.9 s, decode 13.7 s; output follows the
+reference's motion, `results/trn2_3xl_ref2va_3sref_grid.jpg`; `deploy/ref2va_3s_3xl.sh`). What it
+needed: the VAE encoder at 128-px tiles for video clips (`PIKA_VAE_ENCODE_TILE=128`; the 256-px
+FP32 clip NEFF does not stage), the text encoder and DiT parked for the reference encodes, the
+references encoded before the text encode (`encode_references_first`).
+**A 5 s reference (81.6k rows) still fails**: in the serving process, NEFFs fail to stage with
+`NMGR:dlr_kelf_stage Failed to create logical core info for subgraph 0 to 1` (NRT_RESOURCE in
+`nrt_load_util`, no HBM pressure: ~8 GB used). The same NEFFs stage standalone
+(`neuron-explorer capture`, LNC2). Moving work out of the failing graph moves the failure on:
+attention by heads (1 or 2 a call) -> still fails; by query rows -> still fails; by query and key
+rows (`attention_kv_rows_per_call`, exact softmax merge, device-checked) -> fails; adding
+`unload_neffs_above_rows: 0` (every encode NEFF unloaded before the DiT) -> every DiT graph stages
+but the epilogue's then fails ("Failed to load collectives for model"). Not the driver
+(2.x.12078 prerelease and released 2.31.8 both fail), not scratchpad (failing NEFFs need 0-3.9 GB,
+working ones 3 GB), not vm.max_map_count. Looks like a per-process staging resource the loaded
+NEFFs consume; next: an NRT-side repro for the Neuron runtime team, or LNC1 (no subgraph 0->1).
 
 Server request body (MiniMax-H3 canonical schema `minimax_h3.request/v1`; `task` and `target` are
 required): `{"task": "t2va", "prompt": "...", "target": {"short_edge": 768, "aspect_ratio": "16:9",

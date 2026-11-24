@@ -1196,7 +1196,7 @@ index fdb0b46..2d3a520 100644
 +        dist.broadcast(result, src=ranks[last], group=cpu_group, async_op=True).wait(timeout)
 +        return from_wire(result)
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
-index f058909..06fb229 100644
+index f058909..efc969c 100644
 --- a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
 +++ b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
 @@ -7,6 +7,7 @@ rank's CP slice of the packed sequence, 1/TP of it per rank under ``tp_sequence_
@@ -1587,12 +1587,13 @@ index f058909..06fb229 100644
  
          self.norm_out = MiniMaxH3AdaLayerNormOut(
              hidden_size=dim, time_embed_dim=cfg.time_embed_dim, eps=cfg.final_norm_eps
-@@ -548,10 +789,169 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -548,10 +789,203 @@ class MiniMaxH3Transformer3DModel(nn.Module):
              raise ValueError(
                  f"`position_ids` must be (seq_len, 3), got {list(position_ids.shape)}."
              )
 -        seq_len = position_ids.shape[0]
 +        num_pad, sp_lengths = self._layout(position_ids.shape[0])
++        self._trace("prologue")
 +        hidden_states, adaln_indices, rotary_emb, kv_valid, temb, row_timesteps = self._prologue(
 +            hidden_states,
 +            audio_hidden_states,
@@ -1608,6 +1609,7 @@ index f058909..06fb229 100644
 +        for block, modulation in zip(self.transformer_blocks, block_modulations, strict=True):
 +            if self._compiled_pre is not None:
 +                tensors = self._block_tensors(block)
++                self._trace("block_pre")
 +                q, k, v = self._compiled_pre(tensors, hidden_states, modulation, adaln_indices, rotary_emb, sp_lengths)
 +                group = self.config.attention_heads_per_call
 +                parts = [
@@ -1615,6 +1617,7 @@ index f058909..06fb229 100644
 +                    for a in range(0, q.shape[1], group)
 +                ]
 +                attn = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
++                self._trace("block_post")
 +                hidden_states = self._compiled_post(tensors, hidden_states, attn, modulation, adaln_indices, sp_lengths)
 +            elif self._compiled_block is not None:
 +                tensors = {**dict(block.named_parameters()), **dict(block.named_buffers())}
@@ -1631,12 +1634,22 @@ index f058909..06fb229 100644
 +                    num_pad,
 +                    sp_lengths,
 +                )
++        self._trace("epilogue")
 +        video_output, audio_output = self._epilogue(
 +            hidden_states, temb, row_timesteps, video_indices, audio_indices, sp_lengths
 +        )
 +        if not return_dict:
 +            return (video_output, audio_output)
 +        return {"sample": video_output, "audio_sample": audio_output}
++
++    def _trace(self, name: str) -> None:
++        """PIKA_TRACE_CALLS=1 (debug): log each compiled graph's name before its first call."""
++        if os.environ.get("PIKA_TRACE_CALLS") != "1":
++            return
++        seen = self.__dict__.setdefault("_traced_calls", set())
++        if name not in seen:
++            seen.add(name)
++            logger.warning("PIKA_TRACE_CALLS first call: %s", name)
 +
 +    # Set by ``compile`` with ``compile_per_block`` (and ``attention_heads_per_call``).
 +    _compiled_block = None
@@ -1692,15 +1705,36 @@ index f058909..06fb229 100644
 +
 +    def _attend_kv_chunks(self, q, k, v, limit):
 +        """Attention over key chunks of at most ``limit`` rows (equal, the last one shorter: no
-+        padded key may take softmax mass), merged exactly (``merge_attention_partials``)."""
++        padded key may take softmax mass), merged exactly (``merge_attention_partials``); the
++        queries also in chunks of at most ``limit`` rows (equal, the last padded by repeating,
++        then cropped). On a trn2.3xlarge an attention NEFF fails to stage once either length is
++        past ~75k, whichever side carries it."""
 +        rows = k.shape[2]
 +        count = -(-rows // limit)
 +        chunk = -(-rows // count)
-+        partials = []
++        keys = []
 +        for c in range(count):
 +            index = torch.arange(c * chunk, min(rows, (c + 1) * chunk), device=k.device)
-+            partials.append(self._compiled_attn_partial(q, k.index_select(2, index), v.index_select(2, index)))
-+        return self._compiled_attn_merge(partials, q.dtype)
++            keys.append((k.index_select(2, index), v.index_select(2, index)))
++        q_rows = q.shape[2]
++        q_count = -(-q_rows // limit)
++        q_chunk = -(-q_rows // q_count)
++        outs = []
++        for c in range(q_count):
++            q_part = q
++            if q_count > 1:
++                index = torch.arange(c * q_chunk, (c + 1) * q_chunk, device=q.device).clamp(max=q_rows - 1)
++                q_part = q.index_select(2, index)
++            self._trace(f"attn_partial q{tuple(q_part.shape)} k{tuple(keys[0][0].shape)}")
++            partials = [self._compiled_attn_partial(q_part, k_part, v_part) for k_part, v_part in keys]
++            self._trace("attn_merge")
++            outs.append(self._compiled_attn_merge(partials, q.dtype))
++        if q_count == 1:
++            return outs[0]
++        out = torch.cat(outs, dim=-1)
++        if q_count * q_chunk != q_rows:
++            out = out.index_select(-1, torch.arange(q_rows, device=out.device))
++        return out
 +
 +    def _attn_partial_call(self, q, k, v):
 +        from sglang_neuron.diffusion.attention.cp_attention import nki_attention_partial
@@ -1758,7 +1792,7 @@ index f058909..06fb229 100644
          if num_pad:
              position_ids = F.pad(position_ids, (0, 0, 0, num_pad))
          # Rank tensors, not ints, so every rank traces the same graph.
-@@ -562,7 +962,7 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -562,7 +996,7 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          if self.sequence_parallel:
              tp_rank = self.tp_coord.rank_in_group_tensor.to(torch.int64)
          # RoPE covers the CP slice attention runs on; the blocks carry `rows`, 1/TP of it under SP.
@@ -1767,7 +1801,7 @@ index f058909..06fb229 100644
              position_ids.shape[0], position_ids.device, self.cp_size, cp_rank, self.tp_size, tp_rank
          )
          kv_valid = None
-@@ -586,25 +986,31 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -586,25 +1020,31 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          temb = self.time_proj(timestep)
          temb = self.time_embedder(temb.to(self.time_embedder.linear_1.weight.dtype))
  
@@ -1812,7 +1846,7 @@ index f058909..06fb229 100644
              self.proj_out.weight.dtype
          )
          output = torch.cat(
-@@ -617,12 +1023,7 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -617,12 +1057,7 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          video_output, audio_output = output.split(
              [self.proj_out.out_features, self.audio_proj_out.out_features], dim=-1
          )
@@ -1826,7 +1860,7 @@ index f058909..06fb229 100644
  
      def _embed_rows(self, sources, text_embeds, video, audio) -> torch.Tensor:
          """``cat([text_embeds, proj_in(video), audio_proj_in(audio)], dim=1)[:, sources]``,
-@@ -652,7 +1053,11 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -652,7 +1087,11 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          corrupts the result (NaN, no error). One tensor per block: slicing one tensor inside
          the DiT graph gives each block its own offsets, so the blocks do not share one compiled
          body and the NEFF grows ~10x, past what fits in HBM next to the VAE.
@@ -1838,7 +1872,7 @@ index f058909..06fb229 100644
          temb = self.time_proj(timestep)
          temb = self.time_embedder(temb.to(self.time_embedder.linear_1.weight.dtype))
          adalns = [block.adaln_proj for block in self.transformer_blocks]
-@@ -664,10 +1069,106 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -664,10 +1103,106 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          # Own buffers, not views of one.
          return tuple(per_block[:, index].contiguous() for index in range(len(adalns)))
  
@@ -1947,7 +1981,7 @@ index f058909..06fb229 100644
          kwargs = dict(kwargs)
          options = kwargs.pop("options", None) or {}
          model_name = options.get("model_name", "minimax_h3_transformer")
-@@ -679,6 +1180,33 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -679,6 +1214,33 @@ class MiniMaxH3Transformer3DModel(nn.Module):
              **kwargs,
          )
  
@@ -1981,7 +2015,7 @@ index f058909..06fb229 100644
      def load_weights(
          self,
          model_name_or_path: str,
-@@ -728,3 +1256,16 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -728,3 +1290,16 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          exact = [i for i, b in enumerate(self.transformer_blocks) if not b.attn.ring_bound_holds]
          if self.cp_size > 1 and exact:
              logger.info("Blocks %s attend over gathered K/V: the ring bound does not hold.", exact)
