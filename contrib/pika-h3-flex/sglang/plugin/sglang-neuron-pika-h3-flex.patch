@@ -1091,7 +1091,7 @@ index fdb0b46..2d3a520 100644
 +        dist.broadcast(result, src=ranks[last], group=cpu_group, async_op=True).wait(timeout)
 +        return from_wire(result)
 diff --git a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
-index f058909..df5e764 100644
+index f058909..ee58f92 100644
 --- a/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
 +++ b/sglang_neuron/diffusion/models/minimax_h3/minimax_h3_transformer.py
 @@ -7,6 +7,7 @@ rank's CP slice of the packed sequence, 1/TP of it per rank under ``tp_sequence_
@@ -1126,7 +1126,7 @@ index f058909..df5e764 100644
  
  _FP32_MODULES = frozenset(DiffusersMiniMaxH3Transformer3DModel._keep_in_fp32_modules)
  
-@@ -90,6 +108,27 @@ class MiniMaxH3Config:
+@@ -90,6 +108,32 @@ class MiniMaxH3Config:
      tp_sequence_parallel: bool = True
      # Reuse a schedule's block_modulations across requests (NeuronMiniMaxH3Model.denoise).
      adaln_cache: bool = True
@@ -1151,10 +1151,15 @@ index f058909..df5e764 100644
 +    # and heads (``_epilogue``). The whole-model graph of a TP4 5 s request needs >110 GB of host
 +    # memory in neuronx-cc (a trn2.3xlarge has 124 GB); a block's is 1/50 of it.
 +    compile_per_block: bool = False
++    # With ``compile_per_block`` at CP 1: the block graph splits around its attention, which runs
++    # as ONE shared graph over this many heads a call (the rank's heads in turn). The 14-head
++    # attention_cte at a TP4 5 s request's 37.7k rows is ~90% of the block NEFF (227 MB of SP
++    # queue JSON, 4.9 GB of DMA rings, a ~5 min load); a 2-head graph is a seventh of it. 0: off.
++    attention_heads_per_call: int = 0
  
      def __post_init__(self):
          assert 2 * MINIMAX_H3_MODALITY_NUM * self.rope_freq_dim <= self.attention_head_dim
-@@ -119,6 +158,41 @@ class MiniMaxH3SwiGLU(nn.Module):
+@@ -119,6 +163,41 @@ class MiniMaxH3SwiGLU(nn.Module):
          self.down_proj_weight = nn.Parameter(torch.empty(inner_per_rank, dim))
          set_weight_loader(self.down_proj_weight, row_weight_loader(inner_per_rank, tp_size))
  
@@ -1196,7 +1201,7 @@ index f058909..df5e764 100644
      def forward(self, x: torch.Tensor, sp_lengths: tuple[int, int] | None = None) -> torch.Tensor:
          # SP: rows are independent, so the padded gathered rows go through untrimmed.
          if sp_lengths is not None:
-@@ -126,6 +200,9 @@ class MiniMaxH3SwiGLU(nn.Module):
+@@ -126,6 +205,9 @@ class MiniMaxH3SwiGLU(nn.Module):
          shape = x.shape
          x = x.reshape(-1, shape[-1])
          num_rows = x.shape[0]
@@ -1206,7 +1211,7 @@ index f058909..df5e764 100644
          # The mlp CTE kernel splits the rows over the LNC cores and fails validation when they do
          # not divide, which its eligibility check misses (the refiner's and an unsplit
          # sequence's rows can be odd). Pad, then drop the pad rows.
-@@ -196,12 +273,72 @@ class MiniMaxH3Attention(nn.Module):
+@@ -196,12 +278,97 @@ class MiniMaxH3Attention(nn.Module):
  
          self.scale = 1.0 / (head_dim**0.5)
          self.ring_bound_holds = True
@@ -1276,10 +1281,35 @@ index f058909..df5e764 100644
 +        q, k, v = (t.transpose(1, 2) for t in (q, k, v))
 +        return nki_attention(q, k, v, self.scale)
 +
++    def pre(self, hidden_states, rotary_emb, sp_lengths):
++        """``forward`` up to the attention: the SP gather, Q/K/V, QK norms and RoPE, token-major
++        ``[B, S, N, D]`` each."""
++        if sp_lengths is not None:
++            hidden_states = sp_entry(hidden_states, self.tp_group, self.tp_size, True, sp_lengths[0])
++        qkv = self._qkv(hidden_states)
++        q, k, v = (
++            t.unflatten(2, (self.num_heads, self.head_dim))
++            for t in torch.tensor_split(qkv, self.qkv_split, dim=-1)
++        )
++        q = self.norm_q(q)
++        k = self.norm_k(k)
++        if rotary_emb is not None:
++            cos, sin = rotary_emb
++            q = _apply_rotary_emb(q, cos, sin)
++            k = _apply_rotary_emb(k, cos, sin)
++        return q, k, v
++
++    def post(self, attn, sp_lengths):
++        """``forward`` after the attention (d-major ``[B, N, D, S]``): out-projection, SP exit."""
++        out = self._out(attn)
++        if sp_lengths is not None:
++            return sp_exit(out, self.tp_group, self.tp_size, True, sp_lengths[1])
++        return sp_exit(out, self.tp_group, self.tp_size, False)
++
      def forward(
          self,
          hidden_states: torch.Tensor,
-@@ -217,7 +354,7 @@ class MiniMaxH3Attention(nn.Module):
+@@ -217,7 +384,7 @@ class MiniMaxH3Attention(nn.Module):
              )
          # A matmul: the fused width (3 x 7168 / TP) does not fit vn.functional.qkv_proj's NKI
          # kernel in SBUF at any TP size the 56 heads allow on 64 cores.
@@ -1288,7 +1318,7 @@ index f058909..df5e764 100644
          q, k, v = (
              t.unflatten(2, (self.num_heads, self.head_dim))
              for t in torch.tensor_split(qkv, self.qkv_split, dim=-1)
-@@ -231,31 +368,24 @@ class MiniMaxH3Attention(nn.Module):
+@@ -231,31 +398,24 @@ class MiniMaxH3Attention(nn.Module):
              q = _apply_rotary_emb(q, cos, sin)
              k = _apply_rotary_emb(k, cos, sin)
  
@@ -1337,10 +1367,23 @@ index f058909..df5e764 100644
          if sp_lengths is not None:
              return sp_exit(out, self.tp_group, self.tp_size, True, sp_lengths[1])
          return sp_exit(out, self.tp_group, self.tp_size, False)
-@@ -356,6 +486,22 @@ def _local_rows(
+@@ -356,6 +516,35 @@ def _local_rows(
      return cp_rows, cp_start + sp_rows, (cp_len, padded_len)
  
  
++class _Call(nn.Module):
++    """``block.<method>`` as a module's forward, for ``functional_call`` with ``block.<name>``
++    tensors."""
++
++    def __init__(self, block: nn.Module, method: str):
++        super().__init__()
++        self.block = block
++        self.method = method
++
++    def forward(self, *args):
++        return getattr(self.block, self.method)(*args)
++
++
 +def _meta_clone(module: nn.Module) -> nn.Module:
 +    """``module``'s structure with meta placeholders for its tensors: each submodule a shallow
 +    copy (process groups, flags and sizes shared, not copied), its parameter, buffer and
@@ -1360,7 +1403,7 @@ index f058909..df5e764 100644
  def _packed_sources(
      text_indices: torch.Tensor, video_indices: torch.Tensor, audio_indices: torch.Tensor
  ) -> torch.Tensor:
-@@ -416,6 +562,8 @@ class MiniMaxH3Block(nn.Module):
+@@ -416,6 +605,8 @@ class MiniMaxH3Block(nn.Module):
              row_indices=adaln_indices,
          )
          attn_out = self.attn(h, rotary_emb, kv_valid, num_pad, sp_lengths)
@@ -1369,7 +1412,7 @@ index f058909..df5e764 100644
          hidden_states, h = adaln_modulate(
              attn_out,
              self._mul(self.norm2, scale_mlp),
-@@ -425,6 +573,7 @@ class MiniMaxH3Block(nn.Module):
+@@ -425,12 +616,49 @@ class MiniMaxH3Block(nn.Module):
              residual=hidden_states,
              gate=gate_msa,
              row_indices=adaln_indices,
@@ -1377,7 +1420,49 @@ index f058909..df5e764 100644
          )
          ff_out = self.ff(h, sp_lengths)
          gate_mlp = gate_mlp.index_select(0, adaln_indices)
-@@ -516,6 +665,9 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+         # Not fused: it would carry into the next block's norm1.
+         return (hidden_states.float() + gate_mlp.float() * ff_out.float()).type_as(hidden_states)
+ 
++    def forward_pre(self, hidden_states, modulation, adaln_indices, rotary_emb, sp_lengths):
++        """``forward`` up to the attention: Q, K, V head-major ``[B, N, S, D]``, contiguous (the
++        rank's heads are then contiguous slices for ``attention_heads_per_call``). ``modulation``
++        is the block's gathered AdaLN tensor, split here (its six slices are views)."""
++        shift_msa, scale_msa = self.adaln_proj.split(modulation)[:2]
++        h = adaln_modulate(
++            hidden_states,
++            self._mul(self.norm1, scale_msa),
++            shift_msa,
++            eps=self.norm1.eps,
++            norm_type="rms_norm",
++            fold_mul=False,
++            row_indices=adaln_indices,
++        )
++        q, k, v = self.attn.pre(h, rotary_emb, sp_lengths)
++        return tuple(t.transpose(1, 2).contiguous() for t in (q, k, v))
++
++    def forward_post(self, hidden_states, attn, modulation, adaln_indices, sp_lengths):
++        """``forward`` after the attention (d-major ``[B, N, D, S]``)."""
++        _, _, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj.split(modulation)
++        attn_out = self.attn.post(attn, sp_lengths)
++        hidden_states, h = adaln_modulate(
++            attn_out,
++            self._mul(self.norm2, scale_mlp),
++            shift_mlp,
++            eps=self.norm2.eps,
++            norm_type="rms_norm",
++            residual=hidden_states,
++            gate=gate_msa,
++            row_indices=adaln_indices,
++            row_quant=getattr(self.ff, "takes_prequantized", False) and _FP8_PREQUANT,
++        )
++        ff_out = self.ff(h, sp_lengths)
++        gate_mlp = gate_mlp.index_select(0, adaln_indices)
++        return (hidden_states.float() + gate_mlp.float() * ff_out.float()).type_as(hidden_states)
++
+     @staticmethod
+     def _mul(norm, scale):
+         """``norm``'s gain folded into ``1 + scale``: the kernel's RMSNorm has no weight."""
+@@ -516,6 +744,9 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          self.transformer_blocks = nn.ModuleList(
              [MiniMaxH3Block(cfg) for _ in range(cfg.num_layers)]
          )
@@ -1387,7 +1472,7 @@ index f058909..df5e764 100644
  
          self.norm_out = MiniMaxH3AdaLayerNormOut(
              hidden_size=dim, time_embed_dim=cfg.time_embed_dim, eps=cfg.final_norm_eps
-@@ -548,10 +700,81 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -548,10 +779,121 @@ class MiniMaxH3Transformer3DModel(nn.Module):
              raise ValueError(
                  f"`position_ids` must be (seq_len, 3), got {list(position_ids.shape)}."
              )
@@ -1406,7 +1491,17 @@ index f058909..df5e764 100644
 +            text_indices,
 +        )
 +        for block, modulation in zip(self.transformer_blocks, block_modulations, strict=True):
-+            if self._compiled_block is not None:
++            if self._compiled_pre is not None:
++                tensors = self._block_tensors(block)
++                q, k, v = self._compiled_pre(tensors, hidden_states, modulation, adaln_indices, rotary_emb, sp_lengths)
++                group = self.config.attention_heads_per_call
++                parts = [
++                    self._compiled_attn(q[:, a : a + group], k[:, a : a + group], v[:, a : a + group])
++                    for a in range(0, q.shape[1], group)
++                ]
++                attn = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
++                hidden_states = self._compiled_post(tensors, hidden_states, attn, modulation, adaln_indices, sp_lengths)
++            elif self._compiled_block is not None:
 +                tensors = {**dict(block.named_parameters()), **dict(block.named_buffers())}
 +                hidden_states = self._compiled_block(
 +                    tensors, hidden_states, modulation, adaln_indices, rotary_emb, kv_valid, num_pad, sp_lengths
@@ -1428,9 +1523,39 @@ index f058909..df5e764 100644
 +            return (video_output, audio_output)
 +        return {"sample": video_output, "audio_sample": audio_output}
 +
-+    # Set by ``compile`` with ``compile_per_block``.
++    # Set by ``compile`` with ``compile_per_block`` (and ``attention_heads_per_call``).
 +    _compiled_block = None
++    _compiled_pre = None
++    _compiled_attn = None
++    _compiled_post = None
 +    _template = None
++    _calls = None
++
++    def _block_tensors(self, block) -> dict:
++        """A block's parameters and buffers, keyed for the ``_Call`` wrappers (``block.<name>``)."""
++        return {f"block.{k}": v for k, v in [*block.named_parameters(), *block.named_buffers()]}
++
++    def _call_wrappers(self):
++        """``_Call`` modules running the template's ``forward_pre`` / ``forward_post``."""
++        if self._calls is None:
++            template = self._block_template()
++            object.__setattr__(self, "_calls", (_Call(template, "forward_pre"), _Call(template, "forward_post")))
++        return self._calls
++
++    def _block_pre_call(self, tensors, hidden_states, modulation, adaln_indices, rotary_emb, sp_lengths):
++        return torch.func.functional_call(
++            self._call_wrappers()[0], tensors, (hidden_states, modulation, adaln_indices, rotary_emb, sp_lengths)
++        )
++
++    def _block_post_call(self, tensors, hidden_states, attn, modulation, adaln_indices, sp_lengths):
++        return torch.func.functional_call(
++            self._call_wrappers()[1], tensors, (hidden_states, attn, modulation, adaln_indices, sp_lengths)
++        )
++
++    def _attn_call(self, q, k, v):
++        """Non-causal attention over one head group, head-major ``[B, g, S, D]`` in, d-major
++        ``[B, g, D, S]`` out (as ``MiniMaxH3Attention._gathered`` at CP 1)."""
++        return nki_attention(q, k, v, self._block_template().attn.scale)
 +
 +    def _block_template(self) -> nn.Module:
 +        """A copy of block 0's structure on the meta device (its tensors only placeholders)."""
@@ -1470,7 +1595,7 @@ index f058909..df5e764 100644
          if num_pad:
              position_ids = F.pad(position_ids, (0, 0, 0, num_pad))
          # Rank tensors, not ints, so every rank traces the same graph.
-@@ -562,7 +785,7 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -562,7 +904,7 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          if self.sequence_parallel:
              tp_rank = self.tp_coord.rank_in_group_tensor.to(torch.int64)
          # RoPE covers the CP slice attention runs on; the blocks carry `rows`, 1/TP of it under SP.
@@ -1479,7 +1604,7 @@ index f058909..df5e764 100644
              position_ids.shape[0], position_ids.device, self.cp_size, cp_rank, self.tp_size, tp_rank
          )
          kv_valid = None
-@@ -586,25 +809,31 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -586,25 +928,31 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          temb = self.time_proj(timestep)
          temb = self.time_embedder(temb.to(self.time_embedder.linear_1.weight.dtype))
  
@@ -1524,7 +1649,7 @@ index f058909..df5e764 100644
              self.proj_out.weight.dtype
          )
          output = torch.cat(
-@@ -617,12 +846,7 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -617,12 +965,7 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          video_output, audio_output = output.split(
              [self.proj_out.out_features, self.audio_proj_out.out_features], dim=-1
          )
@@ -1538,7 +1663,7 @@ index f058909..df5e764 100644
  
      def _embed_rows(self, sources, text_embeds, video, audio) -> torch.Tensor:
          """``cat([text_embeds, proj_in(video), audio_proj_in(audio)], dim=1)[:, sources]``,
-@@ -652,7 +876,11 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -652,7 +995,11 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          corrupts the result (NaN, no error). One tensor per block: slicing one tensor inside
          the DiT graph gives each block its own offsets, so the blocks do not share one compiled
          body and the NEFF grows ~10x, past what fits in HBM next to the VAE.
@@ -1550,7 +1675,7 @@ index f058909..df5e764 100644
          temb = self.time_proj(timestep)
          temb = self.time_embedder(temb.to(self.time_embedder.linear_1.weight.dtype))
          adalns = [block.adaln_proj for block in self.transformer_blocks]
-@@ -664,10 +892,87 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -664,10 +1011,101 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          # Own buffers, not views of one.
          return tuple(per_block[:, index].contiguous() for index in range(len(adalns)))
  
@@ -1628,11 +1753,25 @@ index f058909..df5e764 100644
 +            # One code object serves every block; its guards must not run out before the 50th.
 +            torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
 +            self._block_template()
-+            for attr, suffix in (("_prologue", "pre"), ("_block_call", "block"), ("_epilogue", "post")):
++            graphs = [("_prologue", "_prologue", "pre"), ("_epilogue", "_epilogue", "post")]
++            if self.config.attention_heads_per_call > 0:
++                if self.cp_size > 1:
++                    raise ValueError("attention_heads_per_call needs CP 1 (the ring attention splits by rows)")
++                if self.transformer_blocks[0].attn.num_heads % self.config.attention_heads_per_call:
++                    raise ValueError("attention_heads_per_call must divide the rank's heads")
++                self._call_wrappers()
++                graphs += [
++                    ("_block_pre_call", "_compiled_pre", "block_pre"),
++                    ("_attn_call", "_compiled_attn", "attn"),
++                    ("_block_post_call", "_compiled_post", "block_post"),
++                ]
++            else:
++                graphs.append(("_block_call", "_compiled_block", "block"))
++            for attr, target, suffix in graphs:
 +                compiled = torch.compile(
 +                    getattr(type(self), attr).__get__(self), *args, options={**base, "model_name": f"{name}_{suffix}"}, **rest
 +                )
-+                setattr(self, "_compiled_block" if attr == "_block_call" else attr, compiled)
++                setattr(self, target, compiled)
 +        else:
 +            super().compile(*args, **kwargs)
 +        if self.config.adaln_table:
@@ -1640,7 +1779,7 @@ index f058909..df5e764 100644
          kwargs = dict(kwargs)
          options = kwargs.pop("options", None) or {}
          model_name = options.get("model_name", "minimax_h3_transformer")
-@@ -679,6 +984,33 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -679,6 +1117,33 @@ class MiniMaxH3Transformer3DModel(nn.Module):
              **kwargs,
          )
  
@@ -1674,7 +1813,7 @@ index f058909..df5e764 100644
      def load_weights(
          self,
          model_name_or_path: str,
-@@ -728,3 +1060,16 @@ class MiniMaxH3Transformer3DModel(nn.Module):
+@@ -728,3 +1193,16 @@ class MiniMaxH3Transformer3DModel(nn.Module):
          exact = [i for i, b in enumerate(self.transformer_blocks) if not b.attn.ring_bound_holds]
          if self.cp_size > 1 and exact:
              logger.info("Blocks %s attend over gathered K/V: the ring bound does not hold.", exact)
@@ -4531,10 +4670,10 @@ index 0000000..0fe9497
 +    assert len(values) <= 40
 diff --git a/tests/test_dit_per_block.py b/tests/test_dit_per_block.py
 new file mode 100644
-index 0000000..be000a5
+index 0000000..75e349e
 --- /dev/null
 +++ b/tests/test_dit_per_block.py
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,99 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""CPU checks of the DiT's ``compile_per_block`` path: the prologue / shared-block / epilogue
 +split computes exactly the whole forward, eagerly and under Dynamo (one block graph for every
@@ -4605,6 +4744,33 @@ index 0000000..be000a5
 +    model._compiled_block = torch.compile(model._block_call, backend=counter, fullgraph=True)
 +    split = _run(model, inputs)
 +    assert counter.frame_count == 1, counter.frame_count
++    for w, s in zip(whole, split, strict=True):
++        torch.testing.assert_close(s, w)
++
++
++def test_attention_split_matches_whole(monkeypatch):
++    """``attention_heads_per_call``: the block as pre / per-head-group attention / post graphs is
++    the whole forward (eagerly), and under Dynamo each of the three is one graph for all blocks."""
++    model, _ = _build(monkeypatch, [0], 0)
++    model.build_adaln_table([0.25, 0.5])
++    inputs = _inputs(model)
++    whole = _run(model, inputs)
++    model.config.attention_heads_per_call = 1  # 2 heads a rank in the test model: 2 calls
++    model._compiled_pre, model._compiled_attn, model._compiled_post = (
++        model._block_pre_call, model._attn_call, model._block_post_call)
++    split = _run(model, inputs)
++    for w, s in zip(whole, split, strict=True):
++        torch.testing.assert_close(s, w, rtol=0, atol=0)
++    torch._dynamo.reset()
++    from torch._dynamo.testing import CompileCounter
++
++    counters = [CompileCounter() for _ in range(3)]
++    model._call_wrappers()
++    model._compiled_pre, model._compiled_attn, model._compiled_post = (
++        torch.compile(fn, backend=c, fullgraph=True)
++        for fn, c in zip((model._block_pre_call, model._attn_call, model._block_post_call), counters))
++    split = _run(model, inputs)
++    assert [c.frame_count for c in counters] == [1, 1, 1], [c.frame_count for c in counters]
 +    for w, s in zip(whole, split, strict=True):
 +        torch.testing.assert_close(s, w)
 diff --git a/tests/test_fp8_linear.py b/tests/test_fp8_linear.py
