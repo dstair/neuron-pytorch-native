@@ -15,8 +15,12 @@ Hardware context: trn2, TP=8/LNC=1, Qwen3.6-35B-A3B prefill/decode unless stated
 | Expert-weight DMA as the wall | gate failed 3× | `weight_queue_bytes` = 2.05 GB of 32.18 GB HBM = **6.4%** of traffic at MBU 8.6–12.2%. Pre-registered gate was >15–20% |
 | FP8 CTE prefill kernel, profiled | Tensor only 40% | Vector 64.6% and GpSimd 53.2% bound it; matmul was not the wall |
 
+| FP8 QKᵀ / PV inside `attention_cte` (Pika-H3 DiT, trn2.3xl TP4, 2 heads × 37,735 rows × d128, non-causal, tp_out) — even at **MFU 77%** | PV ceiling **−3.5%** of attention (16.38 → 15.80 ms/call), ≈ 1.2 s of a 76 s request | QKᵀ: d=128 is already ONE BF16 pass; `double_row` only saves instructions when contraction ≥ 256. PV: halving its matmuls (BF16 "skip" and `double_row` on reinterpreted bytes measure the same) barely moves the call, because the Scalar exp (~0.7 µs per [128×512]) and the Vector scale+row-max PSUM eviction are each as loaded as PE (block: Tensor 77.8 / Vector 75.3 / Scalar 74.8% active). Also: `dma_transpose` takes 2-byte dtypes only, so a real FP8 P needs a pair-packed transpose (two E4M3 keys per 2-byte element, which lands in the `double_row` (K, 2, f) layout). That was designed but not built. Numerics were fine (CPU emulation: E4M3 P+V 2.7–3.8% rel. L2, mostly V) |
+
 FP8 **is** a real capacity lever (5.08 vs 8.94 GB/core at 40L, bit-identical). It is not a
-speed lever while MFU sits near 10%. See `fp8-quantization-perf`.
+speed lever while MFU sits near 10%, and not inside a balanced flash attention even at MFU 77%:
+bound the payoff by halving the PE work (`tools/attn_ceiling.py` in pika-h3-flex) before building.
+See `fp8-quantization-perf`.
 
 ## Batch as a prefill throughput lever — refuted (capacity only)
 

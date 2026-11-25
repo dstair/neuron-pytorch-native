@@ -41,7 +41,12 @@ This file is the handoff state.
     ref): the VAE encoder NEFF does not stage beside the DiT -> `park_transformer_during_encode`.
   - Ideas measured and dropped: VAE tile batching (OOM at batch 2), all components resident (OOM),
     attention tp_out (same speed). Left: an FP8 linear that takes the d-major attention output
-    (saves its transpose, ~2.4 s a request), FP8 QK/PV attention (PE is the critical path). FP8 kernel check at TP4 shapes: all pass
+    (saves its transpose, ~2.4 s a request). FP8 kernel check at TP4 shapes: all pass
+  - **FP8 QK/PV attention: REFUTED 2026-11-24** (`tools/attn_ceiling.sh 37735 2 bf16 skip dr_fake`,
+    fork from `tools/make_attn_fork.py`): halving the PV matmuls takes the 2-head 37,735-row call from
+    16.38 to 15.80 ms (−3.5%, ≈1.2 s a request); QKᵀ at d=128 cannot gain from `double_row`. The
+    attention is balanced across Tensor/Scalar(exp)/Vector(row-max eviction), so the next attention
+    lever has to cut Scalar *and* Vector per-score work, not PE. Ledger: skills nki-perf-patterns refuted-levers.
   (`tools/fp8_3xl_check.py`; vs BF16 rel. error 3.6-6.5%, the E4M3 norm).
 
 ## No box

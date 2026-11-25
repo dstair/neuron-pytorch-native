@@ -1,0 +1,39 @@
+# Ceiling experiment (numerics ignored): "skip" drops every other paired PV matmul (BF16);
+# "dr_fake" issues one double_row FP8 matmul per key-tile pair on the BF16 bytes reinterpreted.
+_PV_MODE = "bf16"
+
+
+def _pv_pairs(mm2_tiles, bufs, pv_grp, large_tile_idx, d_tile, mm2_psum_tile, atp):
+    done = set()
+    i = 0
+    while i + 1 < len(mm2_tiles):
+        a = mm2_tiles[i]
+        b = mm2_tiles[i + 1]
+        ok = (a.mm2_grp_i == b.mm2_grp_i and a.mm2_i % 2 == 0 and b.mm2_i == a.mm2_i + 1
+              and a.num_p == _V_TILE_SZ and b.num_p == _V_TILE_SZ and a.num_f == b.num_f and not a.is_prior)
+        if not ok:
+            i += 1
+            continue
+        exp_t = bufs.exp_tp_sb[pv_grp][large_tile_idx][a.mm2_grp_i]
+        dv = atp.d_tile_size_par_dim_v
+        if _PV_MODE == "skip":
+            nisa.nc_matmul(
+                mm2_psum_tile[d_tile][:dv, : a.num_f],
+                bufs.v_sb[a.v_tile_idx][d_tile][: a.num_p, :dv],
+                exp_t[: a.num_p, nl.ds(a.mm2_i * _V_TILE_SZ, a.num_f)],
+            )
+        else:
+            mov = exp_t[:, nl.ds(a.mm2_i * _V_TILE_SZ, _V_TILE_SZ)].view(nl.float8_e4m3).reshape((_V_TILE_SZ, 2, _V_TILE_SZ))
+            st = bufs.v_sb[a.v_tile_idx][d_tile][:, :dv].view(nl.float8_e4m3).reshape((_V_TILE_SZ, 2, dv))
+            nisa.nc_matmul(
+                mm2_psum_tile[d_tile][:dv, :_V_TILE_SZ],
+                st,
+                mov,
+                perf_mode=nisa.matmul_perf_mode.double_row,
+            )
+        done.add(i)
+        done.add(i + 1)
+        i += 2
+    return done
+
+
