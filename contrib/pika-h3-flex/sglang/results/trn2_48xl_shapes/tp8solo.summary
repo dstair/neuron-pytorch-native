@@ -1,0 +1,4 @@
+== tp8solo
+tp8solo_r0.log: first 212.19 s, timed [41.95, 43.75, 48.63, 52.26, 53.07, 52.74, 52.5, 52.53]
+timed requests 8, median 52.38 s (min 41.95, max 53.07)
+window 397.4 s -> 72 req/h, box cost 794.9 chip-s/request (3xl best: 76-80; 48xl TP8xCP8: ~112)

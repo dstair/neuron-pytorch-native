@@ -1,0 +1,19 @@
+== tp4x16
+tp4x16_r0.log: first 856.64 s, timed [89.38, 101.79, 101.8]
+tp4x16_r1.log: first 845.47 s, timed [85.54, 90.9, 92.94]
+tp4x16_r10.log: first 834.07 s, timed [90.08, 102.2, 101.38]
+tp4x16_r11.log: first 855.0 s, timed [87.93, 98.21, 100.7]
+tp4x16_r12.log: first 851.4 s, timed [80.94, 84.36, 87.39]
+tp4x16_r13.log: first 858.95 s, timed [90.2, 101.41, 103.5]
+tp4x16_r14.log: first 857.75 s, timed [89.23, 101.08, 102.54]
+tp4x16_r15.log: first 857.85 s, timed [86.49, 93.05, 96.34]
+tp4x16_r2.log: first 844.61 s, timed [87.73, 95.69, 96.38]
+tp4x16_r3.log: first 875.29 s, timed [88.11, 98.16, 98.57]
+tp4x16_r4.log: first 848.15 s, timed [89.26, 100.76, 99.75]
+tp4x16_r5.log: first 858.98 s, timed [83.31, 88.28, 90.92]
+tp4x16_r6.log: first 850.02 s, timed [86.82, 96.97, 97.3]
+tp4x16_r7.log: first 844.03 s, timed [85.28, 92.76, 94.53]
+tp4x16_r8.log: first 851.37 s, timed [84.41, 92.08, 94.83]
+tp4x16_r9.log: first 854.0 s, timed [85.44, 92.61, 94.3]
+timed requests 48, median 92.85 s (min 80.94, max 103.50)
+window 295.3 s -> 585 req/h, box cost 98.4 chip-s/request (3xl best: 76-80; 48xl TP8xCP8: ~112)

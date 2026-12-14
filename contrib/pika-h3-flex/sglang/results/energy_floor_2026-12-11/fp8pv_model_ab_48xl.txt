@@ -1,0 +1,70 @@
+23:39:04 started ab_fp8pv_r0 on cores 0-7
+23:39:04 started ab_fp8pv_r1 on cores 8-15
+23:39:04 started ab_fp8pv_r2 on cores 16-23
+23:39:05 started ab_fp8pv_r3 on cores 24-31
+23:49:41 barrier: 4 ready, 0 dead
+23:55:34 all done
+== ab_fp8pv
+ab_fp8pv_r0.log: first 304.85 s, timed [42.99, 42.99, 42.92, 43.02, 43.03, 43.0, 43.02, 43.04]
+ab_fp8pv_r1.log: first 296.15 s, timed [43.02, 43.02, 42.97, 43.05, 43.02, 43.0, 43.01, 43.03]
+ab_fp8pv_r2.log: first 296.24 s, timed [42.93, 42.96, 42.9, 42.9, 42.92, 42.9, 42.9, 42.89]
+ab_fp8pv_r3.log: first 298.28 s, timed [43.05, 43.01, 42.92, 43.03, 43.0, 43.03, 43.03, 43.03]
+timed requests 32, median 43.00 s (min 42.89, max 43.05)
+window 344.5 s -> 334 req/h, box cost 172.2 chip-s/request (3xl best: 76-80; 48xl TP8xCP8: ~112)
+23:39:04 started ab_bf16_r0 on cores 32-39
+23:39:04 started ab_bf16_r1 on cores 40-47
+23:39:04 started ab_bf16_r2 on cores 48-55
+23:39:05 started ab_bf16_r3 on cores 56-63
+23:49:41 barrier: 4 ready, 0 dead
+23:56:25 all done
+== ab_bf16
+ab_bf16_r0.log: first 297.69 s, timed [40.3, 41.72, 43.66, 45.89, 48.24, 48.71, 48.45, 47.85]
+ab_bf16_r1.log: first 295.86 s, timed [41.65, 43.55, 47.41, 50.72, 52.04, 51.81, 51.54, 51.35]
+ab_bf16_r2.log: first 297.39 s, timed [42.41, 43.72, 47.26, 51.4, 53.4, 53.24, 53.01, 52.87]
+ab_bf16_r3.log: first 302.78 s, timed [40.93, 42.75, 47.06, 50.26, 52.06, 51.92, 52.0, 51.7]
+timed requests 32, median 48.58 s (min 40.30, max 53.40)
+window 397.4 s -> 290 req/h, box cost 198.7 chip-s/request (3xl best: 76-80; 48xl TP8xCP8: ~112)
+23:57:12 started abs_fp8pv_r0 on cores 32-39
+23:57:12 started abs_fp8pv_r1 on cores 40-47
+23:57:13 started abs_fp8pv_r2 on cores 48-55
+23:57:13 started abs_fp8pv_r3 on cores 56-63
+00:08:00 barrier: 4 ready, 0 dead
+00:13:53 all done
+== abs_fp8pv
+abs_fp8pv_r0.log: first 299.87 s, timed [42.98, 42.98, 42.98, 42.96, 42.87, 42.95, 42.98, 43.02]
+abs_fp8pv_r1.log: first 298.49 s, timed [43.02, 42.96, 42.97, 43.07, 43.0, 43.11, 43.3, 43.58]
+abs_fp8pv_r2.log: first 302.23 s, timed [42.97, 42.94, 42.97, 42.94, 42.84, 42.98, 43.18, 43.34]
+abs_fp8pv_r3.log: first 294.89 s, timed [42.95, 42.96, 42.99, 42.88, 42.89, 42.94, 42.92, 42.89]
+timed requests 32, median 42.97 s (min 42.84, max 43.58)
+window 345.3 s -> 334 req/h, box cost 172.7 chip-s/request (3xl best: 76-80; 48xl TP8xCP8: ~112)
+23:57:12 started abs_bf16_r0 on cores 0-7
+23:57:12 started abs_bf16_r1 on cores 8-15
+23:57:13 started abs_bf16_r2 on cores 16-23
+23:57:13 started abs_bf16_r3 on cores 24-31
+00:07:50 barrier: 4 ready, 0 dead
+00:14:27 all done
+== abs_bf16
+abs_bf16_r0.log: first 294.83 s, timed [41.2, 42.5, 45.65, 48.9, 50.96, 51.12, 50.77, 50.41]
+abs_bf16_r1.log: first 289.65 s, timed [41.77, 43.24, 46.74, 50.34, 52.29, 52.33, 51.93, 51.79]
+abs_bf16_r2.log: first 293.25 s, timed [41.88, 43.24, 46.93, 50.16, 51.96, 51.77, 51.56, 51.13]
+abs_bf16_r3.log: first 306.41 s, timed [40.58, 41.92, 45.49, 48.37, 50.42, 51.02, 50.7, 50.42]
+timed requests 32, median 50.38 s (min 40.58, max 52.33)
+window 390.8 s -> 295 req/h, box cost 195.4 chip-s/request (3xl best: 76-80; 48xl TP8xCP8: ~112)
+SUMMARY attn_fp8pv compiled and ran (no full window)
+SUMMARY attn_fp8pv per-core TF/s: first 30 s 67.5, last 60 s 55.3, windows 35
+SUMMARY attn_fp8pv per-core TF/s: first 30 s 67.6, last 60 s 55.1, windows 35
+SUMMARY attn_fp8pv per-core TF/s: first 30 s 67.5, last 60 s 55.1, windows 35
+SUMMARY attn_fp8pv per-core TF/s: first 30 s 67.6, last 60 s 55.1, windows 35
+SUMMARY attn compiled and ran (no full window)
+SUMMARY attn per-core TF/s: first 30 s 73.4, last 60 s 47.0, windows 35
+SUMMARY attn per-core TF/s: first 30 s 62.2, last 60 s 46.9, windows 35
+SUMMARY attn per-core TF/s: first 30 s 62.2, last 60 s 46.9, windows 35
+SUMMARY attn per-core TF/s: first 30 s 62.1, last 60 s 46.9, windows 35
+H=1 S=3000: fp8 vs bf16 kernel rel 3.569e-02 (finite True); on 456 rows vs fp32 host: bf16 1.974e-03, fp8 3.416e-02, last 103 rows fp8 3.463e-02; time bf16 0.299 ms fp8 0.340 ms (0.878x)
+H=1 S=13159: fp8 vs bf16 kernel rel 4.066e-02 (finite True); on 456 rows vs fp32 host: bf16 2.503e-03, fp8 4.153e-02, last 103 rows fp8 3.863e-02; time bf16 1.404 ms fp8 1.729 ms (0.812x)
+H=2 S=37735: fp8 vs bf16 kernel rel 4.521e-02 (finite True); on 456 rows vs fp32 host: bf16 3.237e-03, fp8 4.624e-02, last 103 rows fp8 4.751e-02; time bf16 16.508 ms fp8 21.777 ms (0.758x)
+H=2 S=37735: fp8 vs bf16 kernel rel 4.509e-02 (finite True); on 456 rows vs fp32 host: bf16 3.237e-03, fp8 4.628e-02, last 103 rows fp8 4.756e-02; time bf16 16.505 ms fp8 22.602 ms (0.730x)
+H=2 S=37735: fp8 vs bf16 kernel rel nan (finite False); on 456 rows vs fp32 host: bf16 3.237e-03, fp8 nan, last 103 rows fp8 nan; time bf16 16.486 ms fp8 14.925 ms (1.105x)
+H=2 S=37735: fp8 vs bf16 kernel rel 4.509e-02 (finite True); on 456 rows vs fp32 host: bf16 3.237e-03, fp8 4.628e-02, last 103 rows fp8 4.756e-02; time bf16 16.513 ms fp8 23.709 ms (0.696x)
+H=2 S=37735: fp8 vs bf16 kernel rel 4.509e-02 (finite True); on 456 rows vs fp32 host: bf16 3.237e-03, fp8 4.628e-02, last 103 rows fp8 4.756e-02; time bf16 16.491 ms fp8 22.511 ms (0.733x)
+H=2 S=37735: fp8 vs bf16 kernel rel 4.509e-02 (finite True); on 456 rows vs fp32 host: bf16 3.237e-03, fp8 4.628e-02, last 103 rows fp8 4.756e-02; time bf16 16.493 ms fp8 22.600 ms (0.730x)

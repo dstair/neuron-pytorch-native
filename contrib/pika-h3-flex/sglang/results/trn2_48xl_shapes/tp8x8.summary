@@ -1,0 +1,11 @@
+== tp8x8
+tp8x8_r0.log: first 298.72 s, timed [41.94, 43.58, 47.35]
+tp8x8_r1.log: first 302.07 s, timed [41.8, 43.29, 45.86]
+tp8x8_r2.log: first 300.53 s, timed [42.4, 43.8, 47.47]
+tp8x8_r3.log: first 305.4 s, timed [41.19, 42.45, 45.94]
+tp8x8_r4.log: first 292.49 s, timed [40.7, 41.73, 44.25]
+tp8x8_r5.log: first 293.58 s, timed [42.8, 44.34, 47.94]
+tp8x8_r6.log: first 293.94 s, timed [42.65, 43.91, 46.1]
+tp8x8_r7.log: first 291.31 s, timed [41.34, 43.28, 46.86]
+timed requests 24, median 43.44 s (min 40.70, max 47.94)
+window 135.3 s -> 638 req/h, box cost 90.2 chip-s/request (3xl best: 76-80; 48xl TP8xCP8: ~112)

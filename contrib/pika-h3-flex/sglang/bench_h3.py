@@ -2,6 +2,7 @@
 # Run inside the sglang-neuron container:  python3 /bench/bench_h3.py --model /models/MiniMax-H3 ...
 import argparse
 import json
+import os
 import time
 
 import numpy as np
@@ -38,6 +39,9 @@ def main():
                     help="comma list, one per run: PRESET or PRESET+paths or default (overrides the two above)")
     ap.add_argument("--time-save", action="store_true",
                     help="time the client side: scheduler round trip, save_outputs (convert + encode + mux)")
+    ap.add_argument("--barrier", default=None,
+                    help="after --barrier-after runs, wait until this file exists (sync replicas for a throughput window)")
+    ap.add_argument("--barrier-after", type=int, default=1)
     args = ap.parse_args()
     timings = {}
     if args.time_save:
@@ -83,6 +87,11 @@ def main():
             for ref in args.ref:
                 kind, uri = ref.split("=", 1)
                 conditions.append({"type": kind, "uri": uri, "role": "reference"})
+        if args.barrier and i == args.barrier_after:
+            print(f"BENCH barrier wait {args.barrier}", flush=True)
+            while not os.path.exists(args.barrier):
+                time.sleep(0.5)
+        t_start = time.time()
         t = time.perf_counter()
         r = gen.generate(
             sampling_params_kwargs=dict(
@@ -103,6 +112,7 @@ def main():
         wall = time.perf_counter() - t
         m = getattr(r, "metrics", None)
         rec = dict(run=i, seed=seed, duration=dur, steps=int(steps), wall_s=round(wall, 2),
+                   t_start=round(t_start, 2), t_end=round(time.time(), 2),
                    x264_preset=preset, paths_only=paths_only)
         if timings:
             rec["client"] = {k: round(v, 3) for k, v in timings.items()}

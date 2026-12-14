@@ -1,0 +1,14 @@
+00:53:51 qref: start PIKA_ATTN_FP8PV=0 {"transformer_overrides": {"adaln_table": true, "compile_per_block": true, "attention_heads_per_call": 1}}
+00:53:52 qbase: start PIKA_ATTN_FP8PV=0 {"transformer_overrides": {"adaln_table": true, "compile_per_block": true, "attention_heads_per_call": 1, "fp8_ffn": true, "fp8_attn": true}}
+00:53:52 qpv: start PIKA_ATTN_FP8PV=1 {"transformer_overrides": {"adaln_table": true, "compile_per_block": true, "attention_heads_per_call": 1, "fp8_ffn": true, "fp8_attn": true}}
+01:03:26 qref: exit 0; 4 runs
+01:03:27 qbase: exit 0; 4 runs
+01:03:27 qpv: exit 0; 4 runs
+config              n                    psnr_mean                    ssim_mean          audio_envelope_corr  audio_log_spectral_distance
+qbase               4       17.973 [17.020,19.360]          0.756 [0.709,0.786]          0.575 [0.318,0.825]          1.337 [1.134,1.782]
+qpv                 4       16.372 [15.950,16.970]          0.733 [0.698,0.770]          0.565 [0.381,0.768]          1.441 [1.308,1.802]
+ref seed vs seed    1       12.150 [12.150,12.150]          0.637 [0.637,0.637]          0.202 [0.202,0.202]          2.256 [2.256,2.256]
+--- qpv vs qbase
+config              n                    psnr_mean                    ssim_mean          audio_envelope_corr  audio_log_spectral_distance
+qpv                 4       16.595 [16.300,17.270]          0.738 [0.723,0.756]          0.617 [0.187,0.928]          1.196 [1.051,1.274]
+01:22:14 QUALITY_DONE

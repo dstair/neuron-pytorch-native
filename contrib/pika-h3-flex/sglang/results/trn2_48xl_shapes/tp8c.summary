@@ -1,0 +1,4 @@
+== tp8c
+tp8c_r0.log: first 493.97 s, timed [41.26, 42.76]
+timed requests 2, median 42.01 s (min 41.26, max 42.76)
+window 84.0 s -> 86 req/h, box cost 672.2 chip-s/request (3xl best: 76-80; 48xl TP8xCP8: ~112)

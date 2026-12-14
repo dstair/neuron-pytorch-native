@@ -1,0 +1,58 @@
+sustained_attn_c0.log:SUMMARY attn per-core TF/s: first 30 s 71.7, last 60 s 44.2, windows 35
+sustained_attn_c1.log:SUMMARY attn per-core TF/s: first 30 s 59.0, last 60 s 44.1, windows 35
+sustained_attn_c2.log:SUMMARY attn per-core TF/s: first 30 s 58.8, last 60 s 44.2, windows 35
+sustained_attn_c3.log:SUMMARY attn per-core TF/s: first 30 s 59.0, last 60 s 44.0, windows 35
+sustained_attn_fork_bf16_c0.log:SUMMARY attn_fork:bf16 per-core TF/s: first 30 s 73.5, last 60 s 44.9, windows 35
+sustained_attn_fork_bf16_c1.log:SUMMARY attn_fork:bf16 per-core TF/s: first 30 s 60.7, last 60 s 44.7, windows 35
+sustained_attn_fork_bf16_c2.log:SUMMARY attn_fork:bf16 per-core TF/s: first 30 s 60.6, last 60 s 44.7, windows 35
+sustained_attn_fork_bf16_c3.log:SUMMARY attn_fork:bf16 per-core TF/s: first 30 s 60.7, last 60 s 44.7, windows 35
+sustained_attn_fork_dr_fake_c0.log:SUMMARY attn_fork:dr_fake per-core TF/s: first 30 s 73.4, last 60 s 44.7, windows 35
+sustained_attn_fork_dr_fake_c1.log:SUMMARY attn_fork:dr_fake per-core TF/s: first 30 s 58.4, last 60 s 44.7, windows 35
+sustained_attn_fork_dr_fake_c2.log:SUMMARY attn_fork:dr_fake per-core TF/s: first 30 s 58.6, last 60 s 44.7, windows 35
+sustained_attn_fork_dr_fake_c3.log:SUMMARY attn_fork:dr_fake per-core TF/s: first 30 s 58.4, last 60 s 44.7, windows 35
+sustained_attn_fork_skip_c0.log:SUMMARY attn_fork:skip per-core TF/s: first 30 s 71.1, last 60 s 45.2, windows 35
+sustained_attn_fork_skip_c1.log:SUMMARY attn_fork:skip per-core TF/s: first 30 s 58.7, last 60 s 45.1, windows 35
+sustained_attn_fork_skip_c2.log:SUMMARY attn_fork:skip per-core TF/s: first 30 s 58.7, last 60 s 45.1, windows 35
+sustained_attn_fork_skip_c3.log:SUMMARY attn_fork:skip per-core TF/s: first 30 s 58.7, last 60 s 45.1, windows 35
+sustained_bf16_gemm_c0.log:SUMMARY bf16_gemm per-core TF/s: first 30 s 97.5, last 60 s 52.8, windows 35
+sustained_bf16_gemm_c1.log:SUMMARY bf16_gemm per-core TF/s: first 30 s 74.0, last 60 s 52.8, windows 35
+sustained_bf16_gemm_c2.log:SUMMARY bf16_gemm per-core TF/s: first 30 s 73.7, last 60 s 52.8, windows 35
+sustained_bf16_gemm_c3.log:SUMMARY bf16_gemm per-core TF/s: first 30 s 73.8, last 60 s 52.8, windows 35
+sustained_fp8_block_4x512_c0.log:SUMMARY fp8_block per-core TF/s: first 30 s 171.7, last 60 s 100.7, windows 35
+sustained_fp8_block_4x512_c1.log:SUMMARY fp8_block per-core TF/s: first 30 s 135.0, last 60 s 100.5, windows 35
+sustained_fp8_block_4x512_c2.log:SUMMARY fp8_block per-core TF/s: first 30 s 136.6, last 60 s 100.5, windows 35
+sustained_fp8_block_4x512_c3.log:SUMMARY fp8_block per-core TF/s: first 30 s 136.3, last 60 s 100.5, windows 35
+sustained_fp8_block_8x256_c0.log:SUMMARY fp8_block per-core TF/s: first 30 s 135.4, last 60 s 100.3, windows 35
+sustained_fp8_block_8x256_c1.log:SUMMARY fp8_block per-core TF/s: first 30 s 135.7, last 60 s 100.3, windows 35
+sustained_fp8_block_8x256_c2.log:SUMMARY fp8_block per-core TF/s: first 30 s 154.7, last 60 s 100.4, windows 35
+sustained_fp8_block_8x256_c3.log:SUMMARY fp8_block per-core TF/s: first 30 s 136.9, last 60 s 100.3, windows 35
+sustained_fp8_block_c0.log:SUMMARY fp8_block per-core TF/s: first 30 s 173.4, last 60 s 99.1, windows 35
+sustained_fp8_block_c1.log:SUMMARY fp8_block per-core TF/s: first 30 s 130.6, last 60 s 99.1, windows 35
+sustained_fp8_block_c2.log:SUMMARY fp8_block per-core TF/s: first 30 s 130.6, last 60 s 99.1, windows 35
+sustained_fp8_block_c3.log:SUMMARY fp8_block per-core TF/s: first 30 s 131.8, last 60 s 99.1, windows 35
+sustained_fp8_gemm_c0.log:SUMMARY fp8_gemm per-core TF/s: first 30 s 176.4, last 60 s 102.0, windows 35
+sustained_fp8_gemm_c1.log:SUMMARY fp8_gemm per-core TF/s: first 30 s 137.6, last 60 s 102.0, windows 35
+sustained_fp8_gemm_c2.log:SUMMARY fp8_gemm per-core TF/s: first 30 s 137.3, last 60 s 102.2, windows 35
+sustained_fp8_gemm_c3.log:SUMMARY fp8_gemm per-core TF/s: first 30 s 137.3, last 60 s 102.0, windows 35
+sustained_pv_bf16_c0.log:SUMMARY attn_fork:bf16 per-core TF/s: first 30 s 73.0, last 60 s 45.5, windows 35
+sustained_pv_bf16_c1.log:SUMMARY attn_fork:bf16 per-core TF/s: first 30 s 61.0, last 60 s 45.4, windows 35
+sustained_pv_bf16_c2.log:SUMMARY attn_fork:bf16 per-core TF/s: first 30 s 61.1, last 60 s 45.4, windows 35
+sustained_pv_bf16_c3.log:SUMMARY attn_fork:bf16 per-core TF/s: first 30 s 61.2, last 60 s 45.4, windows 35
+sustained_pv_dr_fake_c0.log:SUMMARY attn_fork:dr_fake per-core TF/s: first 30 s 82.3, last 60 s 55.2, windows 35
+sustained_pv_dr_fake_c1.log:SUMMARY attn_fork:dr_fake per-core TF/s: first 30 s 74.3, last 60 s 55.1, windows 35
+sustained_pv_dr_fake_c2.log:SUMMARY attn_fork:dr_fake per-core TF/s: first 30 s 74.4, last 60 s 55.1, windows 35
+sustained_pv_dr_fake_c3.log:SUMMARY attn_fork:dr_fake per-core TF/s: first 30 s 74.5, last 60 s 55.1, windows 35
+16:38:24 started susp0_r0 on cores 8-15
+16:45:07 barrier: 1 ready, 0 dead
+16:51:59 all done
+== susp0
+susp0_r0.log: first 222.31 s, timed [42.58, 44.41, 48.27, 53.11, 55.38, 54.39, 53.48, 53.69]
+timed requests 8, median 53.30 s (min 42.58, max 55.38)
+window 405.3 s -> 71 req/h, box cost 810.6 chip-s/request (3xl best: 76-80; 48xl TP8xCP8: ~112)
+16:38:24 started susp1_r0 on cores 16-23
+16:44:57 barrier: 1 ready, 0 dead
+16:51:47 all done
+== susp1
+susp1_r0.log: first 219.39 s, timed [42.53, 44.15, 48.91, 53.32, 54.42, 53.48, 53.21, 53.35]
+timed requests 8, median 53.27 s (min 42.53, max 54.42)
+window 403.4 s -> 71 req/h, box cost 806.8 chip-s/request (3xl best: 76-80; 48xl TP8xCP8: ~112)

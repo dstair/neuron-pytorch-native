@@ -1,7 +1,60 @@
-# Resume: Pika-H3-Flex on SGLang-Neuron (state at 2026-11-23)
+# Resume: Pika-H3-Flex on SGLang-Neuron (state at 2026-12-14)
 
 Read `sglang/README.md` first: results, design, how to run, and *Validation status of the patch*.
 This file is the handoff state.
+
+## Energy floor (2026-12-11): BENCHMARKS.md "Energy floor"
+- Sustained kernel rates on both boxes (`tools/sustained_chip.sh KIND 360`): a 3xl chip sustains
+  1.30-1.34x a 48xl chip on every kernel (both at ~100% of their power cap) -> the 3xl's cost edge is
+  hardware; the model runs at the floor of its kernels (attention 76% of it).
+- Bytes-moved levers measured flat under the cap: FP8 weight-reuse (8x256 tiles; also numerically
+  broken past one row block per core, diff kept at `~/dev/pika-h3-box-backup/fp8_linear_ntile256_REFUTED.diff`)
+  and pad-once (`d92b2a0`, -21% pre/post HBM, kept on: a legal reordering by per-block dumps, `b1b3d8d`
+  `PIKA_DUMP_DIT_BLOCKS` + `tools/dump_cmp.py`).
+- **FP8 PV attention built** (scratch `2450577`, `PIKA_ATTN_FP8PV=1`, default off): +17.5% sustained
+  attention on a 48xl chip (55.1 vs 46.9 TF/s/core), 0.76x cold, 3.6-4.5% rel. L2 per call
+  (BENCHMARKS.md "The real FP8 PV kernel"). Not on the KV-chunked partial path (3xl ref2va). Model
+  A/B done on the 48xl: `/data/bench/ab_fp8pv.sh` and `_swap.sh`, with the fresh cache root
+  `/data/cache_fp8pv` because the new plugin tree changes the cache's KERNEL_SOURCES stamp (the
+  shape driver now takes `CACHE_ROOT`). TP8 under sustained load is **43.0 s flat vs 50.4-53.4 s BF16
+  (-16%, ~86 vs 103 chip-s a request)**; 4 seeds vs BF16: 16.37 dB / SSIM 0.733 (the user accepts a
+  marginal loss for cost). 3xl sustained run done (below): there it ties BF16 once the VAE levers are on.
+- **Levers 2/3/5 (2026-12-12), BENCHMARKS.md "VAE decode", "FP8 QK^T", "trn2.3xl sustained A/B", "Sparse":**
+  - Lever 2 WIN: `PIKA_VAE_FP8=1` (`4a37c87`, 40.3 dB vs BF16 VAE) + `PIKA_VAE_TILE_OVERLAP=32` (`1a1fa3b`,
+    39.4 dB, 196 -> 168 tiles). 3xl decode 10.2 -> 7.0 s. **Best 3xl = BF16 attention + both VAE flags:
+    73.7 s sustained plateau (`ab5_bfv`) vs 79.2 BF16 (-7%)**; FP8 PV + VAE 73.55 flat (`ab4_pvv`), the
+    same cost for -1.6 dB, so BF16 attention is the recommendation (drift re-check 73.57). 48xl 8xTP8 K=16: FP8 PV + VAE 86.0
+    chip-s (`box_pvvae`) vs FP8 PV alone 92.3; BF16 attn + VAE 101.1 (`box_bfvae`): on the 48xl keep FP8 PV.
+  - Lever 3 REFUTED at model level: `PIKA_ATTN_FP8QK=1` (scratch `20aedf3`, unscaled E4M3 Q/K, in-kernel
+    64-partition dma_transposes): kernel +22.5% sustained (63 flat vs 51.6), 7-8% rel per call, but the
+    whole-box model is +9% WORSE (49.9 vs 45.0 s; attention 7.2 vs 5.0 s a block): a clock/power brake.
+    3xl: QK+PV+VAE 76.6 vs PV+VAE 73.55. Quality 16.6 dB vs BF16 ref.
+  - Lever 5 REFUTED by emulation on real DiT dumps (`tools/window_attn_emu.py`, `block_sparse_emu.py`):
+    spatial windows lose 30-100% of the mass; oracle 50% block-sparse is still 5-9% error per call.
+  - Cache roots: `/data/cache_fp8qk` on both boxes (plugin tree = `20aedf3`). Scripts: `deploy/ab4_3xl.sh`,
+    `ab5_3xl.sh`, `box_vae.sh`, `box_bfvae.sh`, `ab_fp8qk.sh`, `box_kern.sh`, `box_bt.sh`.
+- 3xl box now i-073d3a4de7211a657 (ap-southeast-4, EICE; `/data` -> `/mnt/nvme/pika`, fresh cache;
+  docker/containerd moved to NVMe). A cold TP4 model load there swapped (4 ranks x 34 GB RSS on 124 GB)
+  and was stopped. Sustained 3xl runs now done (BENCHMARKS.md "trn2.3xl sustained A/B"); a load there
+  still takes 45-80 min with 25-30 GB swapped (do not kill it as stalled before 80 min).
+
+## trn2.48xlarge replica shapes (2026-12-10), box i-0f4478051d3f177d2, ap-south-2
+- Capacity block cr-06eb7cfe0e10694a2 ends **2026-12-12T11:30Z**. Access: `~/dev/trainium-model-dev/scripts/trn2-box.sh
+  ssh -r ap-south-2 -i i-0f4478051d3f177d2` (works from Claude Code with AWS_PROFILE=kiro). Never stop it.
+- On the box: `/data` RAID0 (6.9 TB); weights from Hugging Face (`/data/models/{MiniMax-H3,Pika-H3-Flex}`,
+  tree `Pika-H3-Flex-Neuron`; the instance role cannot read the ap-southeast-4 bucket); image
+  `sglang-neuron-pika:v0.1.0`; plugin `/data/sglang-neuron` = patch at scratch `a72e68b`; warm cache
+  `/data/cache` for TP4, TP8 (1 and 7 heads a call), TP8xCP2, TP4xCP2 at 5 s.
+- Driver: `deploy/shapes_48xl.sh TAG TP CP N K` (CORE_BASE, PC from `deploy/pcs_48xl.sh`), summary
+  `tools/shapes_summary.py`, power `tools/powmon.sh`. Bootstrap: `deploy/bootstrap_48xl_sg.sh`.
+- Result (BENCHMARKS.md): best = **8 x TP8 (2 chips each), 90.2 chip-s/request over 3 requests, ~107
+  sustained**; 16 x TP4 98.4, TP8xCP2 ~94, TP4xCP2 89-98. None beats the 3xl's 76-80, but that is a
+  3-request number and the **per-chip power throttle** (one replica alone slows 42 -> 52.5 s in ~4 min)
+  will hit a 3xl too: the fair comparison needs a sustained (K >= 8) run on a 3xl.
+- Code fixes this session (scratch repo): `52bb4cd` fp8_attn out-proj K padded to 256s (TP8),
+  `a72e68b` text_encoder_fp8 skips the CP stages' Identity layers.
+- (Block ended 2026-12-12T11:30Z; the box is gone.) Left: energy-per-request levers now matter more than FLOPs (block_pre/post
+  spill traffic, ~25 ms a block at TP4; the slow rank); FP8 text encoder at TP8 (pad the MLP width).
 
 ## trn2.3xlarge bring-up (2026-11-23, in progress)
 - **Box**: `i-02661eae21b4e32cb` (ap-southeast-4, aim334-dev stack, capacity block ends
@@ -48,6 +101,26 @@ This file is the handoff state.
     attention is balanced across Tensor/Scalar(exp)/Vector(row-max eviction), so the next attention
     lever has to cut Scalar *and* Vector per-score work, not PE. Ledger: skills nki-perf-patterns refuted-levers.
   (`tools/fp8_3xl_check.py`; vs BF16 rel. error 3.6-6.5%, the E4M3 norm).
+- **2026-11-25: where a warm DiT block's ~207 ms goes** (`PIKA_BLOCK_TIMING=1`, synced per phase, no
+  cost to the total; `deploy/blkt_3xl.sh`): attention (7 x 2-head calls) 130 ms, block_post 40 ms,
+  block_pre 28 ms, head slices + cat ~1 ms. The attention calls run 113.9 ms standalone with the
+  model's exact inputs (`tools/attn_wrap_bench.py`): the in-model +13% is chip power throttling (all 4
+  cores hot; step times drift 10.1 -> 10.8 s within a request), not software. One rank's attention is
+  consistently ~0.25 s/forward slower and the others wait for it at block_post's collective.
+  - block_pre / block_post profiled (NEFFs found by I/O shape with `tools/neff_id.py`: pre `c8a4b9f7`,
+    post `79c34450` before this change): 25.1 / 40.1 ms, **DMA-bound** (queues ~98% active, PE ~53%),
+    half the HBM traffic is compiler spills of the torch-level elementwise ops (q/k norm, RoPE,
+    head-major transposes, AdaLN, residual).
+  - FP8 linears at TP4 shapes (`tools/lin_bench_3xl.py`): 39.7 ms a block, 150-200 TF/s; compiler
+    BF16 is 4.3x slower (170 ms), so no projection goes back to BF16.
+  - **`fp8_linear_v2` runtime row loop (`PIKA_FP8_SUPER_TILES`, default 18, scratch `bbee832`)**: the
+    PIKA_FP8_MAX_ROWS chunks' pad/split/cat cost 8 ms of the 39.7 (`tools/chunk_bench.py`); one call
+    with a `sequential_range` over 18-tile runs: 32.1 ms, max|diff| 0 (`tools/super_bench.py`). In the
+    model (`deploy/sup18_3xl.sh`): MP4 byte-identical (md5 2b1d554b...), block_pre -2.4 ms/block, but
+    the request only ~-0.5 s (75.6 / 79.0 s): the rank imbalance hides block_post's saving.
+  - Left, ranked: the slow rank (~1.5 s a request if levelled: find which TP rank and why); fusing
+    q/k-norm + RoPE + head-major layout into the QKV kernel's epilogue and the other elementwise ops
+    (~25 ms a block of spill-heavy compiler code); VAE decode (10.3 s).
 
 ## No box
 The trn2.48xlarge (`i-0f2fead61957b77b3`, ap-south-2, capacity block `cr-0d7fb090183ae9198`, CFN

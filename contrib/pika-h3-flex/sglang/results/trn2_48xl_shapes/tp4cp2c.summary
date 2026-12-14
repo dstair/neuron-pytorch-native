@@ -1,0 +1,4 @@
+== tp4cp2c
+tp4cp2c_r0.log: first 1140.85 s, timed [44.32, 45.96, 49.17]
+timed requests 3, median 45.96 s (min 44.32, max 49.17)
+window 139.5 s -> 77 req/h, box cost 743.7 chip-s/request (3xl best: 76-80; 48xl TP8xCP8: ~112)
