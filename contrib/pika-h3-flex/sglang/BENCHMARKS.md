@@ -237,6 +237,23 @@ Once the VAE is FP8 and has fewer tiles, FP8 PV attention gains nothing at the p
 73.73), so **BF16 attention + FP8 VAE + overlap 32** is the recommended config: the same cost without
 FP8 PV's -1.6 dB, at the VAE's own cost (39.4 dB / SSIM 0.978 vs the BF16 VAE).
 
+## trn2.48xl 16 x TP4 with the levers, 2026-12-14 (`deploy/tp4_cb.sh`, new box i-08d53deeb7f890afc, driver 2.32.6)
+
+The 3xl's config (PC_TP4: parking, FP8 everywhere) + FP8 PV + FP8 VAE + overlap 32, one chip a replica,
+cache transplanted from the 3xl. One replica alone (warm): **73.77 s** (= the 3xl's 73.55). Whole box,
+16 replicas, K = 16 (`results/trn2_48xl_tp4_2026-12-14/`):
+
+| shape | median request | chip-s a request: window / median x chips / load-balanced plateau |
+|---|---|---|
+| 16 x TP4 | 79.56 s (73.9-87.5) | **85.1** / 79.6 / 80.9 |
+| 8 x TP8 (`box_pvvae`) | 41.45 s (41.2-45.1) | 86.0 / 82.9 / - |
+| trn2.3xl TP4 (BF16 attention + VAE levers) | 73.7 s plateau | 73.7 |
+
+- TP4 beats TP8 by 1-4% depending on the metric; the 48xl stays **8-15% above the 3xl**.
+- Every replica starts at ~77.5 s; by the end the chips spread 75.6-86.7 s (last 8 requests), so the
+  "window" cost is set by the slowest chip (r0, cores 0-3). Slow chips: 0, 1, 7, 8, 10 (83-87 s); fast:
+  12, 2, 3 (75.6-78.6). The per-chip throttle varies ~15% across one box's chips.
+
 ## Sparse / windowed attention (lever 5), 2026-12-12: refuted by emulation
 
 `tools/window_attn_emu.py` and `tools/block_sparse_emu.py` on the same dumps (packed order: 25 text
